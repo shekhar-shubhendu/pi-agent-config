@@ -1,0 +1,18 @@
+README.md
+  h_38b5217a543620 39-40
+extensions/freehand-like.ts
+  h_38b5217a543620 37,324-332,339,343-345,356-359
+tests/persistence.test.ts
+  h_38b5217a543620 55-77,85,102,105,131,134,154-159,183
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "35bb7f2e5d1e42c12e73c8f72f9bfe8972526c4a",
+  "prompts": {},
+  "humans": {
+    "h_38b5217a543620": {
+      "author": "shekhar-shubhendu <9253059+shekhar-shubhendu@users.noreply.github.com>"
+    }
+  }
+}
