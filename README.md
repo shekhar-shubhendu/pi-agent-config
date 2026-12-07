@@ -55,9 +55,13 @@ Content guard that uses the [gitleaks](https://github.com/gitleaks/gitleaks) CLI
 It scans:
 
 - user prompts
-- tool results
+- tool calls before execution
+- tool results (including `details` and `structuredContent`)
 - assistant messages
-- the assembled outgoing context before each model request (final gate)
+- the assembled outgoing context before each model request
+- the final provider request payload before it leaves the machine
+- agent-start system prompt injections
+- compaction inputs and summaries
 
 If gitleaks finds a potential secret, the content is blocked or replaced with a safe warning and Pi notifies you. It fails closed: if gitleaks cannot be run, the content is blocked.
 
@@ -75,6 +79,7 @@ Prerequisites:
 
 - install the `gitleaks` CLI and make sure it is on `PATH`
 - if gitleaks is installed somewhere else, set `GITLEAKS_PATH=/path/to/gitleaks`
+- optionally set `GITLEAKS_CONFIG=/path/to/gitleaks.toml` to use a custom ruleset
 
 ### `extensions/litellm.ts`
 

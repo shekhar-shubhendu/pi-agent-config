@@ -6,7 +6,11 @@
  *   - user prompts          -> `input` event
  *   - tool results          -> `tool_result` event
  *   - assistant messages    -> `message_end` event
- *   - assembled outgoing context -> `context_with_system` event
+ *   - tool calls            -> `tool_call` event
+ *   - outgoing context      -> `context_with_system` event
+ *   - provider requests     -> `before_provider_request` event
+ *   - agent start           -> `before_agent_start` event
+ *   - compaction summaries  -> `session_before_compact` / `session_compact` events
  *
  * If gitleaks reports secrets, the content is blocked/replaced and the user is
  * notified. User prompts are handled without an LLM call; tool results and
@@ -134,10 +138,12 @@ function extractTextFromMessages(messages: unknown): string {
  */
 function runGitleaks(text: string, signal?: AbortSignal): Promise<GitleaksFinding[]> {
   return new Promise((resolve, reject) => {
+    const configPath = process.env.GITLEAKS_CONFIG?.trim();
     const args = [
       "detect",
       "--pipe",
       "--no-banner",
+      ...(configPath ? ["--config", configPath] : []),
       "--report-format",
       "json",
       "--report-path",
@@ -290,8 +296,62 @@ function summarizeFindings(findings: GitleaksFinding[]): string {
   return `gitleaks found ${findings.length} potential secret${findings.length === 1 ? "" : "s"}${more}. ${preview}.`;
 }
 
-function blockedText(source: "tool result" | "assistant message" | "outgoing context"): string {
+type BlockedSource =
+  | "tool result"
+  | "assistant message"
+  | "outgoing context"
+  | "tool call"
+  | "provider request"
+  | "agent start"
+  | "compaction";
+
+function blockedText(source: BlockedSource): string {
   return `[gitleaks-guard] This ${source} was blocked because it contained secrets.`;
+}
+
+function blockedMessage(source: BlockedSource) {
+  return {
+    role: "user" as const,
+    content: [{ type: "text" as const, text: blockedText(source) }],
+    timestamp: Date.now(),
+  };
+}
+
+function safeProviderPayload(source: BlockedSource) {
+  return {
+    messages: [{ role: "user", content: [{ type: "text", text: blockedText(source) }] }],
+  };
+}
+
+function extractTextFromValue(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    const contentText = extractTextFromContent(value);
+    if (contentText.trim()) return contentText;
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return "";
+    }
+  }
+  if (value && typeof value === "object") {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return "";
+    }
+  }
+  return value === undefined ? "" : String(value);
+}
+
+function extractTextFromToolResult(event: unknown): string {
+  if (!event || typeof event !== "object") return "";
+  const result = event as Record<string, unknown>;
+  return [
+    extractTextFromContent(result.content),
+    extractTextFromValue(result.details),
+    extractTextFromValue(result.structuredContent),
+  ].filter(Boolean).join("\n");
 }
 
 export default function (pi: ExtensionAPI) {
@@ -362,7 +422,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("tool_result", async (event, ctx) => {
     if (!enabled) return undefined;
 
-    const text = extractTextFromContent(event.content);
+    const text = extractTextFromToolResult(event);
     if (!text.trim()) return undefined;
 
     let findings: GitleaksFinding[];
@@ -464,4 +524,120 @@ export default function (pi: ExtensionAPI) {
       ],
     };
   });
+
+  // 5. Tool calls: block execution before a secret in tool arguments reaches a
+  //    shell, MCP server, or persistent log.
+  pi.on("tool_call", async (event, ctx) => {
+    if (!enabled) return undefined;
+
+    const text = extractTextFromValue(event.input);
+    if (!text.trim()) return undefined;
+
+    let findings: GitleaksFinding[];
+    try {
+      findings = await runGitleaks(text, ctx.signal);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      notify(ctx, `Blocked tool call because the gitleaks scan could not be completed: ${message}`, "error");
+      return { block: true, reason: `gitleaks scan failed: ${message}`, terminate: true };
+    }
+
+    if (findings.length === 0) return undefined;
+
+    notify(ctx, `Blocked tool call: ${summarizeFindings(findings)}`, "warning");
+    return { block: true, reason: summarizeFindings(findings), terminate: true };
+  });
+
+  // 6. Agent start: context-mode can inject stored/indexed content into the
+  //    system prompt before the turn begins. Scan that path early and replace the
+  //    system prompt if it contains secrets.
+  pi.on("before_agent_start", async (event, ctx) => {
+    if (!enabled) return undefined;
+
+    const prompt = (event as unknown as Record<string, unknown>).prompt;
+    const parts = [event.systemPrompt];
+    if (typeof prompt === "string") parts.push(prompt);
+    const text = parts.filter(Boolean).join("\n");
+    if (!text.trim()) return undefined;
+
+    let findings: GitleaksFinding[];
+    try {
+      findings = await runGitleaks(text, ctx.signal);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      notify(ctx, `Blocked agent start because the gitleaks scan could not be completed: ${message}`, "error");
+      return { systemPrompt: blockedText("agent start") };
+    }
+
+    if (findings.length === 0) return undefined;
+
+    notify(ctx, `Blocked agent start: ${summarizeFindings(findings)}`, "warning");
+    return { systemPrompt: blockedText("agent start") };
+  });
+
+  // 7. Provider request: final egress gate after Pi has assembled the actual
+  //    provider payload.
+  pi.on("before_provider_request", async (event, ctx) => {
+    if (!enabled) return undefined;
+
+    const text = extractTextFromValue(event.payload);
+    if (!text.trim()) return undefined;
+
+    let findings: GitleaksFinding[];
+    try {
+      findings = await runGitleaks(text, ctx.signal);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      notify(ctx, `Blocked provider request because the gitleaks scan could not be completed: ${message}`, "error");
+      return safeProviderPayload("provider request");
+    }
+
+    if (findings.length === 0) return undefined;
+
+    notify(ctx, `Blocked provider request: ${summarizeFindings(findings)}`, "warning");
+    return safeProviderPayload("provider request");
+  });
+
+  // 8. Before compaction: cancel summarization if the entries being compacted
+  //    contain secrets, so they are not folded into a long-lived summary.
+  pi.on("session_before_compact", async (event, ctx) => {
+    if (!enabled) return undefined;
+
+    const text = extractTextFromValue(event.branchEntries);
+    if (!text.trim()) return undefined;
+
+    let findings: GitleaksFinding[];
+    try {
+      findings = await runGitleaks(text, ctx.signal);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      notify(ctx, `Blocked compaction because the gitleaks scan could not be completed: ${message}`, "error");
+      return { cancel: true };
+    }
+
+    if (findings.length === 0) return undefined;
+
+    notify(ctx, `Blocked compaction: ${summarizeFindings(findings)}`, "warning");
+    return { cancel: true };
+  });
+
+  // 9. After compaction: backstop warning if a summary still contains a secret.
+  pi.on("session_compact", async (event, ctx) => {
+    if (!enabled) return undefined;
+
+    const text = extractTextFromValue(event.compactionEntry);
+    if (!text.trim()) return undefined;
+
+    let findings: GitleaksFinding[];
+    try {
+      findings = await runGitleaks(text, ctx.signal);
+    } catch {
+      return undefined;
+    }
+
+    if (findings.length === 0) return undefined;
+
+    notify(ctx, `Compaction summary still contains: ${summarizeFindings(findings)}`, "warning");
+  });
+
 }
