@@ -6,7 +6,9 @@
  *   - a single `bash` tool (the model sets each command's `timeout` itself),
  *   - no automatic compaction (see .pi/settings.json),
  *   - a per-turn "meter" note the model sees (context tokens, cost, elapsed),
- *   - a `context` tool that lets the model prune its own history.
+ *   - a `context` tool that lets the model prune its own history,
+ *   - the session's skills and MCP servers, folded into the minimal prompt so
+ *     replacing the normal system prompt does not hide either integration.
  *
  * Toggle the mode at runtime with `/freehand` (or `/freehand on|off|status`).
  * The toggle is per-session and in memory: a new session starts enabled.
@@ -14,17 +16,184 @@
  * Load automatically from .pi/extensions/ (project-local) or with:
  *   pi -e .pi/extensions/freehand-like.ts
  */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  formatSkillsForPrompt,
+  getAgentDir,
+  type ExtensionAPI,
+  type NormalizedBuildSystemPromptOptions,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-// FreeHand's model-facing prompt: describe the loop, decide nothing else.
-const PROMPT = `You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.
-
-Tools: bash (run shell commands; set each command's timeout yourself, in seconds) and context (inspect or prune your conversation history).
-
-After each turn the framework appends a line with the turn number, the current context size, tokens and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.`;
+// FreeHand's model-facing prompt lives beside this extension so it can be edited
+// without touching the harness code. `/reload` picks up changes.
+const PROMPT = readFileSync(new URL("./freehand-like.md", import.meta.url), "utf8").trim();
 
 const CONTEXT_TOOL = "context";
+const MCP_PREFIX = "mcp__";
+const MCP_RESOURCE_TOOLS = ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
+
+type McpConfig = Record<string, unknown>;
+
+/**
+ * Read one mcp.json. Configuration errors are left to pi's built-in MCP loader;
+ * this is only used to describe servers that have not connected yet.
+ */
+function readMcpJson(path: string): Record<string, McpConfig> {
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as { mcpServers?: unknown };
+    if (!parsed || typeof parsed !== "object" || !parsed.mcpServers || typeof parsed.mcpServers !== "object") {
+      return {};
+    }
+    return parsed.mcpServers as Record<string, McpConfig>;
+  } catch {
+    return {};
+  }
+}
+
+/** Merge user and (trusted) project MCP entries by name, keeping pi's override rules. */
+function configuredMcpServers(cwd: string, projectTrusted: boolean): Map<string, McpConfig> {
+  const merged = new Map(Object.entries(readMcpJson(join(getAgentDir(), "mcp.json"))));
+  if (projectTrusted) {
+    for (const [name, config] of Object.entries(readMcpJson(join(cwd, ".pi", "mcp.json")))) {
+      const base = merged.get(name);
+      const replaces = config && typeof config === "object" && ("command" in config || "url" in config || "type" in config);
+      merged.set(name, replaces || !base ? config : { ...base, ...config });
+    }
+  }
+  return merged;
+}
+
+function serverFromToolName(toolName: string): string {
+  const rest = toolName.slice(MCP_PREFIX.length);
+  const separator = rest.indexOf("__");
+  return separator === -1 ? rest : rest.slice(0, separator);
+}
+
+function exposuresOf(config: McpConfig): Set<string> {
+  const exposures = new Set<string>();
+  const exposure = typeof config.exposure === "string" ? config.exposure : "codemode";
+  exposures.add(exposure === "codemode-deferred" ? "deferred" : exposure);
+  if (config.toolExposure && typeof config.toolExposure === "object") {
+    for (const value of Object.values(config.toolExposure as Record<string, unknown>)) {
+      if (typeof value === "string") exposures.add(value === "codemode-deferred" ? "deferred" : value);
+    }
+  }
+  return exposures;
+}
+
+function enabledMcpConfig(config: McpConfig): boolean {
+  return config.enabled !== false;
+}
+
+/**
+ * Describe configured and connected MCP servers without relying on pi's normal
+ * `mcp_servers` prompt section, which a forced prompt would discard. It also
+ * catches servers that are still connecting, using mcp.json and extension
+ * registrations before their tools exist.
+ */
+function renderMcpSection(
+  pi: ExtensionAPI,
+  options: NormalizedBuildSystemPromptOptions,
+  projectTrusted: boolean,
+): string | undefined {
+  type Group = {
+    description?: string;
+    configuredExposures: Set<string>;
+    toolExposures: Set<string>;
+    toolCount: number;
+  };
+  const groups = new Map<string, Group>();
+
+  const addConfig = (name: string, config: McpConfig) => {
+    if (!enabledMcpConfig(config)) return;
+    const group = groups.get(name) ?? {
+      configuredExposures: new Set<string>(),
+      toolExposures: new Set<string>(),
+      toolCount: 0,
+    };
+    for (const exposure of exposuresOf(config)) group.configuredExposures.add(exposure);
+    if (!group.description && typeof config.description === "string" && config.description.trim()) {
+      group.description = config.description.trim();
+    }
+    groups.set(name, group);
+  };
+
+  for (const [name, config] of configuredMcpServers(options.cwd, projectTrusted)) addConfig(name, config);
+  for (const server of pi.getMcpServers()) {
+    // A server in mcp.json takes precedence over an extension registration.
+    if (!groups.has(server.name)) addConfig(server.name, server.config as unknown as McpConfig);
+  }
+
+  const allTools = pi.getAllTools();
+  for (const tool of allTools) {
+    if (!tool.name.startsWith(MCP_PREFIX)) continue;
+    const namespace = tool.namespace?.name;
+    const name = namespace?.startsWith(MCP_PREFIX) ? namespace.slice(MCP_PREFIX.length) : serverFromToolName(tool.name);
+    const group = groups.get(name) ?? {
+      configuredExposures: new Set<string>(),
+      toolExposures: new Set<string>(),
+      toolCount: 0,
+    };
+    group.toolExposures.add(tool.exposure);
+    group.toolCount += 1;
+    if (!group.description && tool.namespace?.description?.trim()) {
+      group.description = tool.namespace.description.trim();
+    }
+    groups.set(name, group);
+  }
+
+  const lines: string[] = [];
+  const reached = new Set<string>();
+  for (const name of [...groups.keys()].sort()) {
+    const group = groups.get(name)!;
+    const exposureSet = group.toolExposures.size > 0 ? group.toolExposures : group.configuredExposures;
+    const ways: string[] = [];
+    if (exposureSet.has("direct") || exposureSet.has("model-only")) {
+      ways.push("tools are declared to you");
+      reached.add("direct");
+    }
+    if (exposureSet.has("codemode")) {
+      ways.push("call its tools from codemode scripts (find them with searchTools())");
+      reached.add("codemode");
+    }
+    if (exposureSet.has("deferred")) {
+      ways.push("load its tools with tool_search");
+      reached.add("tool_search");
+    }
+    if (ways.length === 0) continue;
+    const description = group.description ? `: ${group.description}` : "";
+    lines.push(`- ${name} (${ways.join("; ")})${description}`);
+  }
+
+  const resourceTools = MCP_RESOURCE_TOOLS.filter((name) => allTools.some((tool) => tool.name === name));
+  if (lines.length === 0 && resourceTools.length === 0) {
+    return options.sections.mcp_servers?.trim() || undefined;
+  }
+
+  const intro = ["MCP servers available this session."];
+  if (reached.has("direct")) intro.push("Direct tools are declared with names beginning `mcp__`.");
+  if (reached.has("codemode")) intro.push("Codemode tools are callable from codemode scripts.");
+  if (reached.has("tool_search")) intro.push("Deferred tools can be loaded with `tool_search`.");
+  if (resourceTools.length > 0) intro.push(`MCP resources: ${resourceTools.join(", ")}.`);
+  return [...intro, ...lines].join("\n");
+}
+
+/** The FreeHand prompt plus the session resources we must not hide. */
+function buildPrompt(
+  pi: ExtensionAPI,
+  options: NormalizedBuildSystemPromptOptions,
+  projectTrusted: boolean,
+): string {
+  const parts = [PROMPT];
+  const mcp = renderMcpSection(pi, options, projectTrusted);
+  if (mcp) parts.push(`<mcp_servers>\n${mcp}\n</mcp_servers>`);
+
+  const skills = formatSkillsForPrompt(options.skills ?? [], "bash").trim();
+  if (skills) parts.push(`<skills>\n${skills}\n</skills>`);
+  return parts.join("\n\n");
+}
 
 // Context edits queued by the `context` tool, applied at the end of the turn.
 type ContextEdit = { targetId: string; replacement: string | null };
@@ -158,10 +327,12 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  // 1. Replace the whole system prompt with the minimal descriptive one.
-  pi.on("before_agent_start", (event) => {
+  // 1. Replace the whole system prompt with the minimal descriptive one, but
+  //    carry skills and MCP servers across so the replacement does not remove
+  //    the only description the model gets of them.
+  pi.on("before_agent_start", (event, ctx) => {
     if (!enabled) return;
-    event.systemPromptOptions.forceSystemPrompt = PROMPT;
+    event.systemPromptOptions.forceSystemPrompt = buildPrompt(pi, event.systemPromptOptions, ctx.isProjectTrusted());
   });
 
   // 2. At the end of each turn: apply queued context edits, then remember the meter.
