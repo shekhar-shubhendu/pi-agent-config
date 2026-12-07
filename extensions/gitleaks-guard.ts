@@ -1,0 +1,366 @@
+/**
+ * gitleaks-guard
+ *
+ * Scans outgoing conversation content with the gitleaks CLI before it reaches
+ * an LLM provider:
+ *   - user prompts          -> `input` event
+ *   - tool results          -> `tool_result` event
+ *   - assistant messages    -> `message_end` event
+ *
+ * If gitleaks reports secrets, the content is blocked/replaced and the user is
+ * notified. User prompts are handled without an LLM call; tool results and
+ * assistant messages are replaced with a safe warning so the secret is not
+ * included in future context.
+ *
+ * Toggle the guard at runtime with:
+ *   /gitleaks on|off|status
+ *
+ * The toggle is per-session and in memory: a new session starts enabled.
+ */
+import { spawn } from "node:child_process";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+const GITLEAKS = process.env.GITLEAKS_PATH?.trim() || "gitleaks";
+const SCAN_TIMEOUT_MS = 10_000;
+const MAX_OUTPUT_BYTES = 1_000_000;
+
+type GitleaksFinding = {
+  RuleID?: string;
+  Description?: string;
+  StartLine?: number;
+  EndLine?: number;
+  StartColumn?: number;
+  EndColumn?: number;
+  File?: string;
+  [key: string]: unknown;
+};
+
+function notify(ctx: ExtensionContext, message: string, type: "info" | "warning" | "error"): void {
+  if (ctx.hasUI) {
+    ctx.ui.notify(message, type);
+    return;
+  }
+  process.stderr.write(`[gitleaks-guard] ${message}\n`);
+}
+
+function extractTextFromContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+
+  return content
+    .map((part) => {
+      if (!part || typeof part !== "object") return "";
+      const p = part as Record<string, unknown>;
+      if (typeof p.text === "string") return p.text;
+      if (p.type === "toolCall") {
+        const args = typeof p.arguments === "string" ? p.arguments : JSON.stringify(p.arguments ?? {});
+        return `${String(p.name ?? "tool")} ${args}`;
+      }
+      return "";
+    })
+    .join("\n");
+}
+
+function extractTextFromMessage(message: unknown): string {
+  if (!message || typeof message !== "object") return "";
+  const msg = message as Record<string, unknown>;
+  const parts = [extractTextFromContent(msg.content)];
+
+  if (typeof msg.output === "string") parts.push(msg.output);
+  if (typeof msg.command === "string") parts.push(msg.command);
+  if (typeof msg.summary === "string") parts.push(msg.summary);
+
+  const text = parts.filter(Boolean).join("\n");
+  return text.trim() ? text : JSON.stringify(msg);
+}
+
+/**
+ * Run gitleaks against `text` through stdin.
+ *
+ * Returns the parsed JSON findings array. Rejects if gitleaks exits non-zero,
+ * produces malformed JSON, times out, or cannot be spawned.
+ */
+function runGitleaks(text: string, signal?: AbortSignal): Promise<GitleaksFinding[]> {
+  return new Promise((resolve, reject) => {
+    const args = [
+      "detect",
+      "--pipe",
+      "--no-banner",
+      "--report-format",
+      "json",
+      "--report-path",
+      "-",
+      "--exit-code",
+      "0",
+      "--log-level",
+      "error",
+    ];
+
+    const child = spawn(GITLEAKS, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      shell: false,
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let outputBytes = 0;
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      child.kill("SIGTERM");
+      const force = setTimeout(() => {
+        if (!settled && child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+      }, 2_000);
+      force.unref?.();
+      reject(new Error(`gitleaks scan timed out after ${SCAN_TIMEOUT_MS}ms`));
+    }, SCAN_TIMEOUT_MS);
+    timer.unref?.();
+
+    const onAbort = () => {
+      if (!settled) child.kill("SIGTERM");
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+
+    const succeed = (findings: GitleaksFinding[]) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(findings);
+    };
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+
+    child.stdout.on("data", (chunk: string) => {
+      if (outputBytes + Buffer.byteLength(chunk) > MAX_OUTPUT_BYTES) {
+        fail(new Error("gitleaks output exceeded 1 MB"));
+        child.kill("SIGTERM");
+        return;
+      }
+      outputBytes += Buffer.byteLength(chunk);
+      stdout += chunk;
+    });
+
+    child.stderr.on("data", (chunk: string) => {
+      if (outputBytes + Buffer.byteLength(chunk) > MAX_OUTPUT_BYTES) {
+        stderr += chunk.slice(0, Math.max(0, MAX_OUTPUT_BYTES - outputBytes));
+        outputBytes = MAX_OUTPUT_BYTES;
+        return;
+      }
+      outputBytes += Buffer.byteLength(chunk);
+      stderr += chunk;
+    });
+
+    child.on("error", (error) => {
+      fail(new Error(`failed to start gitleaks: ${error.message}`));
+    });
+
+    child.on("close", (code, signalCode) => {
+      if (settled) return;
+
+      if (signalCode) {
+        fail(new Error(`gitleaks was terminated (${signalCode})`));
+        return;
+      }
+
+      if (code !== 0) {
+        const detail = stderr.trim() || `exit code ${code}`;
+        fail(new Error(`gitleaks failed: ${detail}`));
+        return;
+      }
+
+      const raw = stdout.trim();
+      if (!raw) {
+        succeed([]);
+        return;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        fail(new Error("gitleaks returned non-JSON output"));
+        return;
+      }
+
+      if (!Array.isArray(parsed)) {
+        fail(new Error("gitleaks returned an unexpected JSON shape"));
+        return;
+      }
+
+      succeed(parsed as GitleaksFinding[]);
+    });
+
+    child.stdin.on("error", (error) => {
+      // EPIPE while gitleaks is shutting down is not a scan failure; close handles it.
+      if ((error as NodeJS.ErrnoException).code !== "EPIPE") {
+        fail(new Error(`failed to write prompt to gitleaks: ${error.message}`));
+      }
+    });
+
+    child.stdin.end(text);
+  });
+}
+
+function describeFinding(finding: GitleaksFinding, index: number): string {
+  const rule = finding.RuleID ?? `finding-${index + 1}`;
+  const line = finding.StartLine != null ? `line ${finding.StartLine}` : null;
+  const column = finding.StartColumn != null ? `column ${finding.StartColumn}` : null;
+  const location = [line, column].filter(Boolean).join(", ");
+  const detail = finding.Description ? ` (${finding.Description})` : "";
+  return location ? `${rule}${detail} at ${location}` : `${rule}${detail}`;
+}
+
+function summarizeFindings(findings: GitleaksFinding[]): string {
+  const preview = findings.slice(0, 5).map(describeFinding).join("; ");
+  const more = findings.length > 5 ? ` and ${findings.length - 5} more` : "";
+  return `gitleaks found ${findings.length} potential secret${findings.length === 1 ? "" : "s"}${more}. ${preview}.`;
+}
+
+function blockedText(source: "tool result" | "assistant message" | "outgoing context"): string {
+  return `[gitleaks-guard] This ${source} was blocked because it contained secrets.`;
+}
+
+export default function (pi: ExtensionAPI) {
+  let enabled = true;
+
+  function setEnabled(next: boolean) {
+    enabled = next;
+  }
+
+  pi.registerCommand("gitleaks", {
+    description: "Enable or disable gitleaks prompt scanning",
+    getArgumentCompletions: (prefix) => {
+      const matches = ["on", "off", "status"].filter((option) => option.startsWith(prefix));
+      return matches.length > 0 ? matches.map((value) => ({ value, label: value })) : null;
+    },
+    handler: async (args, ctx) => {
+      const arg = args.trim().toLowerCase();
+      if (arg === "" || arg === "toggle") {
+        setEnabled(!enabled);
+      } else if (arg === "on" || arg === "enable") {
+        setEnabled(true);
+      } else if (arg === "off" || arg === "disable") {
+        setEnabled(false);
+      } else if (arg !== "status") {
+        notify(ctx, `Unknown argument "${arg}". Use /gitleaks [on|off|status].`, "warning");
+        return;
+      }
+      notify(ctx, `Gitleaks prompt guard ${enabled ? "on" : "off"}.`, "info");
+    },
+  });
+
+  // 1. User prompts: block them before the first LLM call.
+  pi.on("input", async (event, ctx) => {
+    if (!enabled || event.source === "extension") {
+      return { action: "continue" };
+    }
+
+    const prompt = event.text;
+    if (!prompt.trim()) {
+      return { action: "continue" };
+    }
+
+    let findings: GitleaksFinding[];
+    try {
+      findings = await runGitleaks(prompt, ctx.signal);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      notify(ctx, `Blocked prompt because the gitleaks scan could not be completed: ${message}`, "error");
+      return { action: "handled" };
+    }
+
+    if (findings.length === 0) {
+      return { action: "continue" };
+    }
+
+    notify(ctx, `Blocked prompt: ${summarizeFindings(findings)}`, "warning");
+    return { action: "handled" };
+  });
+
+  // 2. Tool results: replace secrets read from files, env, command output, etc.
+  pi.on("tool_result", async (event, ctx) => {
+    if (!enabled) return undefined;
+
+    const text = extractTextFromContent(event.content);
+    if (!text.trim()) return undefined;
+
+    let findings: GitleaksFinding[];
+    try {
+      findings = await runGitleaks(text, ctx.signal);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      notify(ctx, `Blocked tool result because the gitleaks scan could not be completed: ${message}`, "error");
+      return {
+        content: [{ type: "text", text: blockedText("tool result") }],
+        details: undefined,
+        structuredContent: undefined,
+      };
+    }
+
+    if (findings.length === 0) return undefined;
+
+    notify(ctx, `Blocked tool result: ${summarizeFindings(findings)}`, "warning");
+    return {
+      content: [{ type: "text", text: blockedText("tool result") }],
+      details: undefined,
+      structuredContent: undefined,
+    };
+  });
+
+  // 3. Assistant messages: replace model-generated messages that contain secrets
+  //    so they cannot be sent back to the provider in later turns.
+  pi.on("message_end", async (event, ctx) => {
+    if (!enabled) return undefined;
+
+    const text = extractTextFromMessage(event.message);
+    if (!text.trim()) return undefined;
+
+    let findings: GitleaksFinding[];
+    try {
+      findings = await runGitleaks(text, ctx.signal);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      notify(ctx, `Blocked assistant message because the gitleaks scan could not be completed: ${message}`, "error");
+      const original = event.message as Record<string, unknown>;
+      return {
+        message: {
+          ...original,
+          content: [{ type: "text", text: blockedText("assistant message") }],
+        },
+      };
+    }
+
+    if (findings.length === 0) return undefined;
+
+    notify(ctx, `Blocked assistant message: ${summarizeFindings(findings)}`, "warning");
+    const original = event.message as Record<string, unknown>;
+    return {
+      message: {
+        ...original,
+        content: [{ type: "text", text: blockedText("assistant message") }],
+      },
+    };
+  });
+}
