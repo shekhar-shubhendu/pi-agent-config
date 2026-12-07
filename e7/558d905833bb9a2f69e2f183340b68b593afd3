@@ -1,0 +1,28 @@
+.gitignore
+  h_38b5217a543620 1
+README.md
+  h_38b5217a543620 18-23,101-136,201
+extensions/freehand-like.ts
+  h_38b5217a543620 25,309-313,332
+extensions/gitleaks-guard.ts
+  h_38b5217a543620 252-256,275
+extensions/lib/litellm-router.ts
+  h_38b5217a543620 1-80
+extensions/litellm.ts
+  h_38b5217a543620 26-29,42,106,116,129,242-259,264-275,277-282,284,293,296-307,320-323,331-332,339-342,364-366,368-369,426-427
+tests/litellm-router-cli.test.mjs
+  h_38b5217a543620 1-70
+tests/litellm-router.test.ts
+  h_38b5217a543620 1-74
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "e7558d905833bb9a2f69e2f183340b68b593afd3",
+  "prompts": {},
+  "humans": {
+    "h_38b5217a543620": {
+      "author": "shekhar-shubhendu <9253059+shekhar-shubhendu@users.noreply.github.com>"
+    }
+  }
+}
