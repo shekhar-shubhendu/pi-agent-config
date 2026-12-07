@@ -6,6 +6,7 @@
  *   - user prompts          -> `input` event
  *   - tool results          -> `tool_result` event
  *   - assistant messages    -> `message_end` event
+ *   - assembled outgoing context -> `context_with_system` event
  *
  * If gitleaks reports secrets, the content is blocked/replaced and the user is
  * notified. User prompts are handled without an LLM call; tool results and
@@ -107,9 +108,22 @@ function extractTextFromMessage(message: unknown): string {
   if (typeof msg.output === "string") parts.push(msg.output);
   if (typeof msg.command === "string") parts.push(msg.command);
   if (typeof msg.summary === "string") parts.push(msg.summary);
+  if (msg.sections && typeof msg.sections === "object") {
+    for (const value of Object.values(msg.sections as Record<string, unknown>)) {
+      if (typeof value === "string") parts.push(value);
+    }
+  }
 
   const text = parts.filter(Boolean).join("\n");
   return text.trim() ? text : JSON.stringify(msg);
+}
+
+function extractTextFromMessages(messages: unknown): string {
+  if (!Array.isArray(messages)) return "";
+  return messages
+    .map((message) => extractTextFromMessage(message))
+    .filter(Boolean)
+    .join("\n");
 }
 
 /**
@@ -406,6 +420,48 @@ export default function (pi: ExtensionAPI) {
         ...original,
         content: [{ type: "text", text: blockedText("assistant message") }],
       },
+    };
+  });
+
+  // 4. Outgoing context: final gate before each provider request. Extensions such
+  //    as context-mode can inject stored or indexed content into the system prompt
+  //    or transcript without going through the per-message scans above, so scan the
+  //    assembled full transcript (system messages included) and replace it if any
+  //    secret is present.
+  pi.on("context_with_system", async (event, ctx) => {
+    if (!enabled) return undefined;
+
+    const text = extractTextFromMessages(event.messages);
+    if (!text.trim()) return undefined;
+
+    let findings: GitleaksFinding[];
+    try {
+      findings = await runGitleaks(text, ctx.signal);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      notify(ctx, `Blocked outgoing context because the gitleaks scan could not be completed: ${message}`, "error");
+      return {
+        messages: [
+          {
+            role: "user",
+            content: [{ type: "text", text: blockedText("outgoing context") }],
+            timestamp: Date.now(),
+          },
+        ],
+      };
+    }
+
+    if (findings.length === 0) return undefined;
+
+    notify(ctx, `Blocked outgoing context: ${summarizeFindings(findings)}`, "warning");
+    return {
+      messages: [
+        {
+          role: "user",
+          content: [{ type: "text", text: blockedText("outgoing context") }],
+          timestamp: Date.now(),
+        },
+      ],
     };
   });
 }

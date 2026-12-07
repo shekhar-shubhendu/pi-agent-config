@@ -50,13 +50,14 @@ The toggle is persisted across sessions in `~/.pi/agent/settings.json` under `"f
 
 ### `extensions/gitleaks-guard.ts`
 
-Prompt/tool-result guard that uses the [gitleaks](https://github.com/gitleaks/gitleaks) CLI to scan content before it reaches the model provider.
+Content guard that uses the [gitleaks](https://github.com/gitleaks/gitleaks) CLI to scan content before it reaches the model provider.
 
 It scans:
 
 - user prompts
 - tool results
 - assistant messages
+- the assembled outgoing context before each model request (final gate)
 
 If gitleaks finds a potential secret, the content is blocked or replaced with a safe warning and Pi notifies you. It fails closed: if gitleaks cannot be run, the content is blocked.
 
