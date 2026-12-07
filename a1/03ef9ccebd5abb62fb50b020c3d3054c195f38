@@ -1,0 +1,14 @@
+extensions/freehand-like.md
+  h_38b5217a543620 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "a103ef9ccebd5abb62fb50b020c3d3054c195f38",
+  "prompts": {},
+  "humans": {
+    "h_38b5217a543620": {
+      "author": "shekhar-shubhendu <9253059+shekhar-shubhendu@users.noreply.github.com>"
+    }
+  }
+}
