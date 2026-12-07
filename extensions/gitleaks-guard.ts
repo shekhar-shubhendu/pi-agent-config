@@ -249,6 +249,11 @@ export default function (pi: ExtensionAPI) {
     enabled = next;
   }
 
+  function updateStatus(ctx: ExtensionContext) {
+    if (ctx.hasUI) ctx.ui.setStatus("gitleaks", `Gitleaks: ${enabled ? "on" : "off"}`);
+  }
+  pi.on("session_start", (_event, ctx) => updateStatus(ctx));
+
   pi.registerCommand("gitleaks", {
     description: "Enable or disable gitleaks prompt scanning",
     getArgumentCompletions: (prefix) => {
@@ -267,6 +272,7 @@ export default function (pi: ExtensionAPI) {
         notify(ctx, `Unknown argument "${arg}". Use /gitleaks [on|off|status].`, "warning");
         return;
       }
+      updateStatus(ctx);
       notify(ctx, `Gitleaks prompt guard ${enabled ? "on" : "off"}.`, "info");
     },
   });

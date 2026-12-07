@@ -22,6 +22,7 @@ import {
   formatSkillsForPrompt,
   getAgentDir,
   type ExtensionAPI,
+  type ExtensionContext,
   type NormalizedBuildSystemPromptOptions,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -305,6 +306,11 @@ export default function (pi: ExtensionAPI) {
 
   registerContextTool("direct");
 
+  function updateStatus(ctx: ExtensionContext) {
+    if (ctx.hasUI) ctx.ui.setStatus("freehand", `FreeHand: ${enabled ? "on" : "off"}`);
+  }
+  pi.on("session_start", (_event, ctx) => updateStatus(ctx));
+
   pi.registerCommand("freehand", {
     description: "Enable or disable FreeHand mode",
     getArgumentCompletions: (prefix) => {
@@ -323,6 +329,7 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify(`Unknown argument "${arg}". Use /freehand [on|off|status].`, "warning");
         return;
       }
+      updateStatus(ctx);
       ctx.ui.notify(`FreeHand mode ${enabled ? "on" : "off"}.`, "info");
     },
   });

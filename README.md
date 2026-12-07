@@ -15,6 +15,12 @@ Pi extensions and agent configuration.
 
 ## Extensions
 
+In the interactive footer, each loaded extension reports its state, for example:
+`FreeHand: on  Gitleaks: off  LiteLLM: auto → selected-model`.
+The first two follow `/freehand` and `/gitleaks`; `on` means enabled, not that a scan passed.
+LiteLLM shows `auto` until the router picks a model, the model ID for a manual selection,
+or `inactive` when using another provider. These indicators do not trigger scans or API calls.
+
 ### `extensions/freehand-like.ts`
 
 FreeHand-like mode for Pi.
@@ -92,6 +98,42 @@ Configure and refresh from a Pi session:
 
 `/litellm setup` also fetches the catalog immediately. Select the provider's models through `/model` or `pi --model litellm/<model-id>`.
 
+#### Optional task routing
+
+Add a `router` block to `~/.pi/agent/litellm.json`, alongside the existing provider settings. Replace the two execution model IDs below with IDs from your gateway catalog; their descriptions tell the router when paying for the more capable model is worthwhile.
+
+```json
+{
+  "baseUrl": "http://localhost:4000/v1",
+  "apiKeyEnv": "LITELLM_API_KEY",
+  "router": {
+    "enabled": true,
+    "decisionModel": "decision-model",
+    "endpoint": "/v1/decisions",
+    "fallback": "standard-model",
+    "candidates": [
+      {
+        "id": "fast-model",
+        "description": "Lowest cost. Routine edits, summaries and simple questions."
+      },
+      {
+        "id": "standard-model",
+        "description": "Higher cost. Complex debugging, planning and multi-file changes."
+      }
+    ]
+  }
+}
+```
+
+Restart Pi or `/reload`, then select `/model litellm/auto` (or `pi --model litellm/auto`). Use your configured provider name in place of `litellm`. Manual selections never call Decisions. Omit `router` or set `enabled` to `false` to disable it. If `auto` already exists in the gateway catalog, it remains a normal gateway model.
+
+- Configure `decisionModel` with the model ID your gateway provides for decisions/routing (defaults to `"decision-model"` if omitted). The default path is `/v1/decisions` at the gateway origin. Overrides must use the same origin and the [Decisions choice API](https://developers.openai.com/api/docs/guides/decisions). The router uses the provider credential and does not follow redirects.
+- For each new user request, the router sends up to 4,096 characters of its text and the eligible choice descriptions. No system prompt, prior conversation, images or tool outputs are sent to Decisions. The chosen chat model gets the normal Pi context. Short follow-ups that depend on earlier messages may be harder to classify.
+- Only catalog models on the shortlist qualify; a transcript containing images requires a model advertised as image-capable. With one eligible model, routing is local. Otherwise, on a timeout (5 seconds), bad response or network failure, the router uses the configured fallback **only if eligible**. Cancellation stops the request. A tool continuation stays on the chosen model or fails if it can no longer handle the transcript.
+- The interactive status line and `/litellm status` show the last selected model and whether it was a fallback. At $0.10 per million decision input tokens, 500 input tokens cost $0.00005 in addition to execution. Actual savings depend on the shortlist and workload.
+
+To run the offline router tests (Node 24+ and Pi CLI on `PATH`): `node --test tests/litellm-router*test.*`.
+
 Environment-only setup is supported too:
 
 ```sh
@@ -156,6 +198,7 @@ For a single project, copy the files into the project-local extension directory 
 ```sh
 mkdir -p .pi/extensions
 cp /path/to/pi-agent-config/extensions/*.ts .pi/extensions/
+cp -R /path/to/pi-agent-config/extensions/lib .pi/extensions/
 pi
 ```
 

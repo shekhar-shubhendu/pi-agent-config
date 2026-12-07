@@ -23,7 +23,10 @@
  */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { getAgentDir, type ExtensionAPI, type ProviderConfig } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ProviderConfig } from "@earendil-works/pi-coding-agent";
+
+import { getApiProvider, lazyStream } from "@earendil-works/pi-ai/compat";
+import { createRouter } from "./lib/litellm-router.ts";
 
 const PROVIDER_ID = "litellm";
 const DEFAULT_API_KEY_ENV = "LITELLM_API_KEY";
@@ -36,6 +39,7 @@ type LiteLlmConfig = {
   apiKeyEnv: string;
   provider: string;
   modelsFile: string;
+  router?: unknown;
 };
 
 type ChatModel = {
@@ -99,6 +103,7 @@ function loadConfig(): LiteLlmConfig | undefined {
   if (!baseUrl) return undefined;
   return {
     baseUrl: normalizeBaseUrl(baseUrl),
+    router: file.router,
     apiKeyEnv: file.apiKeyEnv ?? process.env.LITELLM_API_KEY_ENV ?? DEFAULT_API_KEY_ENV,
     provider: file.provider ?? PROVIDER_ID,
     modelsFile: file.modelsFile ?? process.env.LITELLM_MODELS_FILE ?? DEFAULT_MODELS_FILE,
@@ -108,6 +113,7 @@ function loadConfig(): LiteLlmConfig | undefined {
 function saveConfig(config: LiteLlmConfig): void {
   writeJson(agentFile(CONFIG_FILE), {
     baseUrl: config.baseUrl,
+    router: config.router,
     apiKeyEnv: config.apiKeyEnv,
     provider: config.provider,
     modelsFile: config.modelsFile,
@@ -120,7 +126,7 @@ function snapshotPath(config: LiteLlmConfig): string {
 
 function loadSnapshot(config: LiteLlmConfig): ModelSnapshot | undefined {
   const snapshot = readJson<ModelSnapshot>(snapshotPath(config));
-  if (!snapshot || !Array.isArray(snapshot.models)) return undefined;
+  if (!snapshot || snapshot.baseUrl !== config.baseUrl || snapshot.provider !== config.provider || !Array.isArray(snapshot.models)) return undefined;
   return snapshot;
 }
 
@@ -233,21 +239,49 @@ function saveSnapshot(config: LiteLlmConfig, models: ChatModel[]): void {
   writeJson(snapshotPath(config), snapshot);
 }
 
-function providerConfig(config: LiteLlmConfig, models: ChatModel[], refresh: (signal?: AbortSignal) => Promise<ChatModel[]>): ProviderConfig {
+function providerConfig(config: LiteLlmConfig, models: ChatModel[], refresh: (signal?: AbortSignal) => Promise<ChatModel[]>, report: (id: string, reason: string) => void): ProviderConfig {
+  const router = createRouter(config.router, config.baseUrl);
+  const routeApi = `litellm-router:${config.provider}`;
+  let catalog = models;
+  function modelList(): NonNullable<ProviderConfig["models"]> {
+    if (!router) return catalog;
+    const concrete = catalog.map(m => ({ ...m, api: "openai-completions" as const }));
+    const candidates = catalog.filter(m => router.ids.has(m.id));
+    if (!candidates.length || catalog.some(m => m.id === "auto")) return concrete;
+    return [...concrete, {
+      id: "auto", name: "Auto (LiteLLM router)", api: routeApi,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      reasoning: candidates.every(m => m.reasoning),
+      input: candidates.some(m => m.input.includes("image")) ? ["text", "image"] : ["text"],
+      contextWindow: Math.min(...candidates.map(m => m.contextWindow)),
+      maxTokens: Math.min(...candidates.map(m => m.maxTokens)),
+    }];
+  }
   return {
     name: "LiteLLM",
     baseUrl: config.baseUrl,
     apiKey: `$${config.apiKeyEnv}`,
-    api: "openai-completions",
-    models,
+    api: router ? routeApi : "openai-completions",
+    models: modelList(),
+    ...(router && { streamSimple: (model, context, options) => lazyStream(model, async () => {
+      const available = catalog;
+      const picked = await router.pick(available, context.messages, options?.sessionId,
+        options?.apiKey ?? process.env[config.apiKeyEnv], options?.signal);
+      const target = available.find(m => m.id === picked.id)!;
+      const api = getApiProvider("openai-completions");
+      if (!api) throw new Error("OpenAI completions adapter is unavailable.");
+      report(target.id, picked.reason);
+      return api.streamSimple({ ...model, ...target, api: "openai-completions" }, context, options);
+    }, undefined, options?.signal) }),
     refreshModels: async (context) => {
-      if (!context.allowNetwork || context.signal.aborted) return models;
-      try {
-        const refreshed = await refresh(context.signal);
-        return refreshed;
-      } catch {
-        return models;
+      if (context.allowNetwork && !context.signal.aborted) {
+        try {
+          catalog = await refresh(context.signal);
+        } catch {
+          return modelList(); // Preserve the cached catalog on a network failure.
+        }
       }
+      return modelList();
     },
   };
 }
@@ -256,7 +290,20 @@ export default function (pi: ExtensionAPI) {
   let config = loadConfig();
   let snapshot = config ? loadSnapshot(config) : undefined;
   let models = snapshot?.models ?? [];
+  let lastRoute: string | undefined;
   let activeProvider = config?.provider ?? PROVIDER_ID;
+
+  // Bound to the current UI selection, not the last model used in this session.
+  let showRoute: ((id: string, reason: string) => void) | undefined;
+  function showSelection(ctx: ExtensionContext, model = ctx.model) {
+    showRoute = undefined;
+    if (!ctx.hasUI) return;
+    const status = (text: string) => ctx.ui.setStatus("litellm-router", `LiteLLM: ${text}`);
+    if (!config || model?.provider !== activeProvider) return status("inactive");
+    if (model.api !== `litellm-router:${activeProvider}`) return status(model.id);
+    status("auto");
+    showRoute = (id, reason) => status(`auto → ${id}${reason === "fallback" ? " (fallback)" : ""}`);
+  }
 
   const refresh = async (signal?: AbortSignal): Promise<ChatModel[]> => {
     if (!config) throw new Error("LiteLLM is not configured. Run /litellm setup <url> [api-key-env-var].");
@@ -270,7 +317,10 @@ export default function (pi: ExtensionAPI) {
   const register = () => {
     if (!config) return;
     activeProvider = config.provider;
-    pi.registerProvider(activeProvider, providerConfig(config, models, refresh));
+    pi.registerProvider(activeProvider, providerConfig(config, models, refresh, (id, reason) => {
+      lastRoute = `${activeProvider}/${id} (${reason})`;
+      showRoute?.(id, reason);
+    }));
   };
 
   // Cached models are available immediately, including to `pi --list-models`.
@@ -278,12 +328,17 @@ export default function (pi: ExtensionAPI) {
 
   // If this is a fresh configuration, fetch once in the background. Existing
   // snapshots stay cheap; /litellm refresh updates them explicitly.
-  pi.on("session_start", () => {
+  pi.on("session_start", (_event, ctx) => {
+    showSelection(ctx);
     if (!config || models.length > 0) return;
     void refresh()
       .then(() => register())
       .catch(() => {});
   });
+
+  pi.on("model_select", (event, ctx) => showSelection(ctx, event.model));
+  pi.on("before_agent_start", (_event, ctx) => showSelection(ctx));
+  pi.on("session_shutdown", () => { showRoute = undefined; });
 
   pi.registerCommand("litellm", {
     description: "Configure or refresh the LiteLLM provider",
@@ -306,9 +361,12 @@ export default function (pi: ExtensionAPI) {
           config = {
             baseUrl: normalizeBaseUrl(baseUrl),
             apiKeyEnv,
-            provider: PROVIDER_ID,
-            modelsFile: DEFAULT_MODELS_FILE,
+            provider: config?.provider ?? PROVIDER_ID,
+            modelsFile: config?.modelsFile ?? DEFAULT_MODELS_FILE,
+            router: config?.baseUrl === normalizeBaseUrl(baseUrl) ? config.router : undefined,
           };
+          models = [];
+          snapshot = undefined;
           saveConfig(config);
         } catch (error) {
           ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
@@ -365,7 +423,8 @@ export default function (pi: ExtensionAPI) {
       const fetchedAt = snapshot?.fetchedAt ? `, fetched ${snapshot.fetchedAt}` : ", never fetched";
       ctx.ui.notify(
         `LiteLLM provider "${activeProvider}" → ${config.baseUrl}; ${models.length} model(s)${fetchedAt}; ` +
-          `${config.apiKeyEnv} is ${keyPresent}; models file ${snapshotPath(config)}.`,
+          `${config.apiKeyEnv} is ${keyPresent}; models file ${snapshotPath(config)}.` +
+          (lastRoute ? ` Last auto route: ${lastRoute}.` : ""),
         "info",
       );
     },
