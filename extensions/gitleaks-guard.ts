@@ -15,14 +15,52 @@
  * Toggle the guard at runtime with:
  *   /gitleaks on|off|status
  *
- * The toggle is per-session and in memory: a new session starts enabled.
+ * The toggle is persisted across sessions in `~/.pi/agent/settings.json`
+ * (defaults to enabled).
  */
 import { spawn } from "node:child_process";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const GITLEAKS = process.env.GITLEAKS_PATH?.trim() || "gitleaks";
 const SCAN_TIMEOUT_MS = 10_000;
 const MAX_OUTPUT_BYTES = 1_000_000;
+const SETTINGS_FILE = "settings.json";
+
+function settingsPath(): string {
+  return join(getAgentDir(), SETTINGS_FILE);
+}
+
+function loadPersistedState(): boolean {
+  try {
+    const data = JSON.parse(readFileSync(settingsPath(), "utf8")) as Record<string, unknown>;
+    if (typeof data.gitleaks === "boolean") return data.gitleaks;
+    if (data.gitleaks && typeof data.gitleaks === "object" && typeof (data.gitleaks as { enabled?: unknown }).enabled === "boolean") {
+      return (data.gitleaks as { enabled: boolean }).enabled;
+    }
+  } catch {
+    // Ignore read or parse errors
+  }
+  return true;
+}
+
+function savePersistedState(enabled: boolean): void {
+  const path = settingsPath();
+  let data: Record<string, unknown> = {};
+  try {
+    data = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+  } catch {
+    data = {};
+  }
+  data.gitleaks = enabled;
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  } catch {
+    // Ignore write failures
+  }
+}
 
 type GitleaksFinding = {
   RuleID?: string;
@@ -243,10 +281,11 @@ function blockedText(source: "tool result" | "assistant message" | "outgoing con
 }
 
 export default function (pi: ExtensionAPI) {
-  let enabled = true;
+  let enabled = loadPersistedState();
 
   function setEnabled(next: boolean) {
     enabled = next;
+    savePersistedState(enabled);
   }
 
   function updateStatus(ctx: ExtensionContext) {

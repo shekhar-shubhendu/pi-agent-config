@@ -31,6 +31,7 @@ import { createRouter } from "./lib/litellm-router.ts";
 const PROVIDER_ID = "litellm";
 const DEFAULT_API_KEY_ENV = "LITELLM_API_KEY";
 const CONFIG_FILE = "litellm.json";
+const SETTINGS_FILE = "settings.json";
 const DEFAULT_MODELS_FILE = "litellm-models.json";
 const FETCH_TIMEOUT_MS = 30_000;
 
@@ -40,6 +41,7 @@ type LiteLlmConfig = {
   provider: string;
   modelsFile: string;
   router?: unknown;
+  model?: string;
 };
 
 type ChatModel = {
@@ -97,16 +99,61 @@ function normalizeBaseUrl(value: string): string {
   return url.toString().replace(/\/$/, "");
 }
 
+function settingsPath(): string {
+  return join(getAgentDir(), SETTINGS_FILE);
+}
+
+function loadPersistedModel(activeProvider: string): string | undefined {
+  try {
+    const data = JSON.parse(readFileSync(settingsPath(), "utf8")) as Record<string, unknown>;
+    if (data.litellm && typeof data.litellm === "object" && typeof (data.litellm as { model?: unknown }).model === "string") {
+      const model = (data.litellm as { model: string }).model.trim();
+      if (model) return model;
+    }
+    if (data.defaultProvider === activeProvider && typeof data.defaultModel === "string") {
+      const model = data.defaultModel.trim();
+      if (model) return model;
+    }
+  } catch {
+    // Ignore read or parse errors
+  }
+  return undefined;
+}
+
+function savePersistedModel(activeProvider: string, modelId: string): void {
+  const path = settingsPath();
+  let data: Record<string, unknown> = {};
+  try {
+    data = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+  } catch {
+    data = {};
+  }
+  const litellmBlock = typeof data.litellm === "object" && data.litellm !== null ? (data.litellm as Record<string, unknown>) : {};
+  litellmBlock.model = modelId;
+  data.litellm = litellmBlock;
+  data.defaultProvider = activeProvider;
+  data.defaultModel = modelId;
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  } catch {
+    // Ignore write failures
+  }
+}
+
 function loadConfig(): LiteLlmConfig | undefined {
   const file = readJson<Partial<LiteLlmConfig>>(agentFile(CONFIG_FILE)) ?? {};
   const baseUrl = file.baseUrl ?? process.env.LITELLM_BASE_URL;
   if (!baseUrl) return undefined;
+  const provider = file.provider ?? PROVIDER_ID;
+  const persistedInSettings = loadPersistedModel(provider);
   return {
     baseUrl: normalizeBaseUrl(baseUrl),
     router: file.router,
     apiKeyEnv: file.apiKeyEnv ?? process.env.LITELLM_API_KEY_ENV ?? DEFAULT_API_KEY_ENV,
-    provider: file.provider ?? PROVIDER_ID,
+    provider,
     modelsFile: file.modelsFile ?? process.env.LITELLM_MODELS_FILE ?? DEFAULT_MODELS_FILE,
+    model: persistedInSettings ?? (typeof file.model === "string" && file.model.trim() ? file.model.trim() : undefined),
   };
 }
 
@@ -117,6 +164,7 @@ function saveConfig(config: LiteLlmConfig): void {
     apiKeyEnv: config.apiKeyEnv,
     provider: config.provider,
     modelsFile: config.modelsFile,
+    ...(config.model ? { model: config.model } : {}),
   });
 }
 
@@ -326,25 +374,68 @@ export default function (pi: ExtensionAPI) {
   // Cached models are available immediately, including to `pi --list-models`.
   register();
 
+  const restorePersistedModel = async (ctx: ExtensionContext) => {
+    if (!config?.model) return;
+    const hasCliModel = process.argv.some(
+      (arg) => arg === "--model" || arg === "-m" || arg.startsWith("--model="),
+    );
+    if (hasCliModel) return;
+
+    if (ctx.model?.provider === activeProvider && ctx.model.id === config.model) {
+      return;
+    }
+    const target = ctx.modelRegistry.find(activeProvider, config.model);
+    if (target) {
+      try {
+        await pi.setModel(target);
+      } catch {
+        // If auth or model validation fails, keep existing selection.
+      }
+    }
+  };
+
   // If this is a fresh configuration, fetch once in the background. Existing
   // snapshots stay cheap; /litellm refresh updates them explicitly.
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
+    if (event.reason === "startup" || event.reason === "new" || event.reason === "reload") {
+      await restorePersistedModel(ctx);
+    }
     showSelection(ctx);
     if (!config || models.length > 0) return;
     void refresh()
       .then(() => register())
+      .then(() => restorePersistedModel(ctx))
       .catch(() => {});
   });
 
-  pi.on("model_select", (event, ctx) => showSelection(ctx, event.model));
+  pi.on("model_select", (event, ctx) => {
+    showSelection(ctx, event.model);
+    if (config && event.model?.provider === activeProvider) {
+      if (config.model !== event.model.id) {
+        config.model = event.model.id;
+        savePersistedModel(activeProvider, event.model.id);
+      }
+    }
+  });
   pi.on("before_agent_start", (_event, ctx) => showSelection(ctx));
   pi.on("session_shutdown", () => { showRoute = undefined; });
 
   pi.registerCommand("litellm", {
     description: "Configure or refresh the LiteLLM provider",
     getArgumentCompletions: (prefix) => {
-      const matches = ["setup", "refresh", "status"].filter((value) => value.startsWith(prefix));
-      return matches.length > 0 ? matches.map((value) => ({ value, label: value })) : null;
+      const parts = prefix.trimStart().split(/\s+/);
+      if (parts.length <= 1) {
+        const matches = ["setup", "refresh", "status", "model"].filter((value) => value.startsWith(parts[0] ?? ""));
+        return matches.length > 0 ? matches.map((value) => ({ value, label: value })) : null;
+      }
+      if (parts[0]?.toLowerCase() === "model") {
+        const subPrefix = parts[1] ?? "";
+        const allIds = models.map((m) => m.id);
+        if (config?.router) allIds.unshift("auto");
+        const matches = allIds.filter((id) => id.startsWith(subPrefix));
+        return matches.length > 0 ? matches.map((value) => ({ value: `model ${value}`, label: value })) : null;
+      }
+      return null;
     },
     handler: async (args, ctx) => {
       const parts = args.trim().split(/\s+/).filter(Boolean);
@@ -364,6 +455,7 @@ export default function (pi: ExtensionAPI) {
             provider: config?.provider ?? PROVIDER_ID,
             modelsFile: config?.modelsFile ?? DEFAULT_MODELS_FILE,
             router: config?.baseUrl === normalizeBaseUrl(baseUrl) ? config.router : undefined,
+            model: config?.baseUrl === normalizeBaseUrl(baseUrl) ? config.model : undefined,
           };
           models = [];
           snapshot = undefined;
@@ -385,6 +477,37 @@ export default function (pi: ExtensionAPI) {
             `LiteLLM config saved, but fetching models failed: ${error instanceof Error ? error.message : String(error)}`,
             "warning",
           );
+        }
+        return;
+      }
+
+      if (action === "model") {
+        if (!config) {
+          ctx.ui.notify("LiteLLM is not configured. Run /litellm setup <backend-url> [api-key-env-var].", "warning");
+          return;
+        }
+        const modelId = parts[1];
+        if (!modelId) {
+          const current = config.model ? `${activeProvider}/${config.model}` : "(none)";
+          ctx.ui.notify(`LiteLLM persisted model selection: ${current}`, "info");
+          return;
+        }
+        const target = ctx.modelRegistry.find(activeProvider, modelId);
+        if (!target) {
+          ctx.ui.notify(`Model "${modelId}" not found in provider "${activeProvider}".`, "error");
+          return;
+        }
+        try {
+          const success = await pi.setModel(target);
+          if (!success) {
+            ctx.ui.notify(`Could not set model to ${activeProvider}/${modelId}: authentication check failed.`, "error");
+            return;
+          }
+          config.model = target.id;
+          savePersistedModel(activeProvider, target.id);
+          ctx.ui.notify(`LiteLLM model set to ${activeProvider}/${target.id} (persisted across sessions in settings.json).`, "info");
+        } catch (error) {
+          ctx.ui.notify(`Failed to set model: ${error instanceof Error ? error.message : String(error)}`, "error");
         }
         return;
       }
@@ -421,9 +544,10 @@ export default function (pi: ExtensionAPI) {
       }
       const keyPresent = process.env[config.apiKeyEnv] ? "set" : "not set";
       const fetchedAt = snapshot?.fetchedAt ? `, fetched ${snapshot.fetchedAt}` : ", never fetched";
+      const persistedModel = config.model ? `; persisted model: ${config.model}` : "";
       ctx.ui.notify(
         `LiteLLM provider "${activeProvider}" → ${config.baseUrl}; ${models.length} model(s)${fetchedAt}; ` +
-          `${config.apiKeyEnv} is ${keyPresent}; models file ${snapshotPath(config)}.` +
+          `${config.apiKeyEnv} is ${keyPresent}; models file ${snapshotPath(config)}${persistedModel}.` +
           (lastRoute ? ` Last auto route: ${lastRoute}.` : ""),
         "info",
       );

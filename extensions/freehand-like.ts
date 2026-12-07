@@ -11,13 +11,14 @@
  *     replacing the normal system prompt does not hide either integration.
  *
  * Toggle the mode at runtime with `/freehand` (or `/freehand on|off|status`).
- * The toggle is per-session and in memory: a new session starts enabled.
+ * The toggle is persisted across sessions in `~/.pi/agent/settings.json`
+ * (defaults to enabled).
  *
  * Load automatically from .pi/extensions/ (project-local) or with:
  *   pi -e .pi/extensions/freehand-like.ts
  */
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import {
   formatSkillsForPrompt,
   getAgentDir,
@@ -31,11 +32,46 @@ import { Type } from "typebox";
 // without touching the harness code. `/reload` picks up changes.
 const PROMPT = readFileSync(new URL("./freehand-like.md", import.meta.url), "utf8").trim();
 
+const SETTINGS_FILE = "settings.json";
 const CONTEXT_TOOL = "context";
 const MCP_PREFIX = "mcp__";
 const MCP_RESOURCE_TOOLS = ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
 
 type McpConfig = Record<string, unknown>;
+
+function settingsPath(): string {
+  return join(getAgentDir(), SETTINGS_FILE);
+}
+
+function loadPersistedState(): boolean {
+  try {
+    const data = JSON.parse(readFileSync(settingsPath(), "utf8")) as Record<string, unknown>;
+    if (typeof data.freehand === "boolean") return data.freehand;
+    if (data.freehand && typeof data.freehand === "object" && typeof (data.freehand as { enabled?: unknown }).enabled === "boolean") {
+      return (data.freehand as { enabled: boolean }).enabled;
+    }
+  } catch {
+    // Ignore read or parse errors
+  }
+  return true;
+}
+
+function savePersistedState(enabled: boolean): void {
+  const path = settingsPath();
+  let data: Record<string, unknown> = {};
+  try {
+    data = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+  } catch {
+    data = {};
+  }
+  data.freehand = enabled;
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  } catch {
+    // Ignore write failures
+  }
+}
 
 /**
  * Read one mcp.json. Configuration errors are left to pi's built-in MCP loader;
@@ -232,7 +268,7 @@ export default function (pi: ExtensionAPI) {
   const edits: ContextEdit[] = [];
   let lastMeter: string | null = null;
   let startedAt = Date.now();
-  let enabled = true;
+  let enabled = loadPersistedState();
 
   // Tools cannot be unregistered, so the documented way to withdraw one is to
   // re-register it with `hidden` exposure; `direct` brings it back.
@@ -285,6 +321,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   function setEnabled(next: boolean) {
+    savePersistedState(next);
     if (next === enabled) return;
     enabled = next;
     registerContextTool(enabled ? "direct" : "hidden");
@@ -304,7 +341,7 @@ export default function (pi: ExtensionAPI) {
     lastMeter = null;
   }
 
-  registerContextTool("direct");
+  registerContextTool(enabled ? "direct" : "hidden");
 
   function updateStatus(ctx: ExtensionContext) {
     if (ctx.hasUI) ctx.ui.setStatus("freehand", `FreeHand: ${enabled ? "on" : "off"}`);

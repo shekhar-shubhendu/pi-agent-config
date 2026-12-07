@@ -15,7 +15,8 @@ Pi extensions and agent configuration.
 │   └── litellm.ts
 ├── tests/
 │   ├── litellm-router.test.ts
-│   └── litellm-router-cli.test.ts
+│   ├── litellm-router-cli.test.ts
+│   └── persistence.test.ts
 ├── package.json
 └── README.md
 ```
@@ -44,7 +45,7 @@ It makes Pi behave like Microsoft's [FreeHand](https://github.com/microsoft/Free
 
 The base prompt lives in `extensions/freehand-like.md`. Edit it and run `/reload` to pick up changes.
 
-The toggle is per-session and in memory. A new session starts with FreeHand mode enabled.
+The toggle is persisted across sessions in `~/.pi/agent/settings.json` under `"freehand"` (defaults to enabled).
 
 ### `extensions/gitleaks-guard.ts`
 
@@ -65,6 +66,8 @@ Runtime toggle:
 /gitleaks off
 /gitleaks status
 ```
+
+The toggle is persisted across sessions in `~/.pi/agent/settings.json` under `"gitleaks"` (defaults to enabled).
 
 Prerequisites:
 
@@ -100,10 +103,11 @@ Configure and refresh from a Pi session:
 ```text
 /litellm setup http://localhost:4000 LITELLM_API_KEY
 /litellm refresh
+/litellm model [model-id]
 /litellm status
 ```
 
-`/litellm setup` also fetches the catalog immediately. Select the provider's models through `/model` or `pi --model litellm/<model-id>`.
+`/litellm setup` also fetches the catalog immediately. Select the provider's models through `/model`, `/litellm model <id>`, or `pi --model litellm/<model-id>`. When you select a LiteLLM model, that selection is persisted in `~/.pi/agent/settings.json` (under `litellm.model`, `defaultProvider`, and `defaultModel`) and restored across sessions.
 
 #### Optional task routing
 
@@ -223,4 +227,5 @@ pi
 ```
 
 - `gitleaks-guard.ts` needs the `gitleaks` binary unless `GITLEAKS_PATH` points to one.
-- `litellm.ts` writes its config to `~/.pi/agent/litellm.json` and its model cache to `~/.pi/agent/litellm-models.json`. Override the latter with `modelsFile` in the config or `LITELLM_MODELS_FILE`.
+- `litellm.ts` writes its gateway config to `~/.pi/agent/litellm.json` and its model cache to `~/.pi/agent/litellm-models.json`. Override the latter with `modelsFile` in the config or `LITELLM_MODELS_FILE`.
+- Persistence across sessions for FreeHand mode (`freehand`), Gitleaks guard (`gitleaks`), and LiteLLM model selection (`litellm.model`, `defaultProvider`, `defaultModel`) is stored directly in Pi's global `~/.pi/agent/settings.json`.
