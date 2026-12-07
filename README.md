@@ -36,7 +36,8 @@ FreeHand-like mode for Pi.
 It makes Pi behave like Microsoft's [FreeHand](https://github.com/microsoft/FreeHand) harness:
 
 - replaces the normal system prompt with a small, purely descriptive prompt
-- leaves the model with a single `bash` tool plus a `context` tool
+- hides the `read`, `edit`, and `write` tools, leaving `bash` for file operations; turning the mode off restores only the file tools that were active before
+- adds `context` without disabling other tools such as MCP integrations
 - the `context` tool lets the model inspect or prune its own conversation history
 - adds a per-turn meter line the model can see (context tokens, cost, elapsed time)
 - keeps the session's skills and MCP servers available in the minimal prompt

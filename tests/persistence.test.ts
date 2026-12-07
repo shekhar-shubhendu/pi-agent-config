@@ -52,6 +52,29 @@ test('Freehand, Gitleaks, and LiteLLM selections are persisted across sessions',
     fileURLToPath(new URL(`../extensions/${name}.ts`, import.meta.url)),
   ]);
 
+  // Inspect Pi's live tool list rather than inferring tool access from the prompt.
+  const probe = join(dir, 'tool-probe.ts');
+  await writeFile(probe, `export default function (pi) {
+    pi.registerCommand('probe-tools', { handler: async (_, ctx) =>
+      ctx.ui.notify('tools:' + JSON.stringify(pi.getActiveTools())) });
+  }`);
+  extensions.push('-e', probe);
+  async function checkTools(
+    send: (message: unknown) => void,
+    until: (check: (event: Record<string, unknown>) => boolean) => Promise<void>,
+    present: string[],
+    absent: string[],
+  ) {
+    send({ type: 'prompt', message: '/probe-tools' });
+    await until(e => {
+      if (typeof e.message !== 'string' || !e.message.startsWith('tools:')) return false;
+      const tools = JSON.parse(e.message.slice(6));
+      for (const name of present) assert.ok(tools.includes(name), `missing ${name}: ${tools}`);
+      for (const name of absent) assert.ok(!tools.includes(name), `unexpected ${name}: ${tools}`);
+      return true;
+    });
+  }
+
   // Session 1: Start with default model-1, toggle freehand off, toggle gitleaks off, switch model to model-2
   {
     const rpc = spawn(
@@ -59,6 +82,7 @@ test('Freehand, Gitleaks, and LiteLLM selections are persisted across sessions',
       ['--agent-dir', dir, '-ne', ...extensions, '-ns', '--no-session', '--mode', 'rpc', '--model', `${provider}/model-1`],
       { cwd: dir, env: { ...process.env, MOCK_PERSIST_KEY: 'test-key' } },
     );
+    t.after(() => rpc.kill());
     const lines = createInterface({ input: rpc.stdout })[Symbol.asyncIterator]();
     async function until(check: (e: Record<string, unknown>) => boolean) {
       for (;;) {
@@ -75,8 +99,10 @@ test('Freehand, Gitleaks, and LiteLLM selections are persisted across sessions',
     });
 
     const send = (msg: unknown) => rpc.stdin.write(JSON.stringify(msg) + '\n');
+    await checkTools(send, until, ['bash', 'context'], ['read', 'edit', 'write']);
     send({ type: 'prompt', message: '/freehand off' });
     await until((e) => e.statusText === 'FreeHand: off');
+    await checkTools(send, until, ['bash', 'read', 'edit', 'write'], ['context']);
 
     send({ type: 'prompt', message: '/gitleaks off' });
     await until((e) => e.statusText === 'Gitleaks: off');
@@ -102,9 +128,10 @@ test('Freehand, Gitleaks, and LiteLLM selections are persisted across sessions',
   {
     const rpc = spawn(
       'pi',
-      ['--agent-dir', dir, '-ne', ...extensions, '-ns', '--no-session', '--mode', 'rpc'],
+      ['--agent-dir', dir, '-ne', ...extensions, '-ns', '--no-session', '--mode', 'rpc', '--tools', 'bash,read,context'],
       { cwd: dir, env: { ...process.env, MOCK_PERSIST_KEY: 'test-key' } },
     );
+    t.after(() => rpc.kill());
     const lines = createInterface({ input: rpc.stdout })[Symbol.asyncIterator]();
     async function until(check: (e: Record<string, unknown>) => boolean) {
       for (;;) {
@@ -124,6 +151,12 @@ test('Freehand, Gitleaks, and LiteLLM selections are persisted across sessions',
     send({ type: 'prompt', message: '/litellm model model-1' });
     await until((e) => e.statusText === 'LiteLLM: model-1');
 
+    send({ type: 'prompt', message: '/freehand on' });
+    await until((e) => e.statusText === 'FreeHand: on');
+    await checkTools(send, until, ['bash', 'context'], ['read', 'edit', 'write']);
+    send({ type: 'prompt', message: '/freehand off' });
+    await until((e) => e.statusText === 'FreeHand: off');
+    await checkTools(send, until, ['bash', 'read'], ['edit', 'write', 'context']);
     send({ type: 'prompt', message: '/freehand on' });
     await until((e) => e.statusText === 'FreeHand: on');
 
@@ -147,6 +180,7 @@ test('Freehand, Gitleaks, and LiteLLM selections are persisted across sessions',
       ['--agent-dir', dir, '-ne', ...extensions, '-ns', '--no-session', '--mode', 'rpc'],
       { cwd: dir, env: { ...process.env, MOCK_PERSIST_KEY: 'test-key' } },
     );
+    t.after(() => rpc.kill());
     const lines = createInterface({ input: rpc.stdout })[Symbol.asyncIterator]();
     async function until(check: (e: Record<string, unknown>) => boolean) {
       for (;;) {

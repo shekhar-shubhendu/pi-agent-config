@@ -34,6 +34,7 @@ const PROMPT = readFileSync(new URL("./freehand-like.md", import.meta.url), "utf
 
 const SETTINGS_FILE = "settings.json";
 const CONTEXT_TOOL = "context";
+const FILE_TOOLS = new Set(["read", "edit", "write"]);
 const MCP_PREFIX = "mcp__";
 const MCP_RESOURCE_TOOLS = ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
 
@@ -320,22 +321,28 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
+  let suspendedTools: string[] = [];
+  function applyFreeHandTools() {
+    const active = pi.getActiveTools();
+    suspendedTools = active.filter((name) => FILE_TOOLS.has(name));
+    const kept = active.filter((name) => !FILE_TOOLS.has(name));
+    if (!kept.includes(CONTEXT_TOOL)) kept.push(CONTEXT_TOOL);
+    pi.setActiveTools(kept);
+  }
+
   function setEnabled(next: boolean) {
     savePersistedState(next);
     if (next === enabled) return;
     enabled = next;
     registerContextTool(enabled ? "direct" : "hidden");
     if (enabled) {
-      // Registering a direct tool activates it, but keep the active set explicit
-      // in case the session had narrowed it earlier.
-      const active = pi.getActiveTools();
-      if (!active.includes(CONTEXT_TOOL)) {
-        pi.setActiveTools([...active, CONTEXT_TOOL]);
-      }
+      applyFreeHandTools();
       startedAt = Date.now();
       return;
     }
-    pi.setActiveTools(pi.getActiveTools().filter((name) => name !== CONTEXT_TOOL));
+    const kept = pi.getActiveTools().filter((name) => name !== CONTEXT_TOOL);
+    pi.setActiveTools([...new Set([...kept, ...suspendedTools])]);
+    suspendedTools = [];
     // Drop work queued under the old mode so it cannot resurface later.
     edits.length = 0;
     lastMeter = null;
@@ -346,7 +353,10 @@ export default function (pi: ExtensionAPI) {
   function updateStatus(ctx: ExtensionContext) {
     if (ctx.hasUI) ctx.ui.setStatus("freehand", `FreeHand: ${enabled ? "on" : "off"}`);
   }
-  pi.on("session_start", (_event, ctx) => updateStatus(ctx));
+  pi.on("session_start", (_event, ctx) => {
+    if (enabled) applyFreeHandTools();
+    updateStatus(ctx);
+  });
 
   pi.registerCommand("freehand", {
     description: "Enable or disable FreeHand mode",
