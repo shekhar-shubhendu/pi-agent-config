@@ -6,11 +6,18 @@ Pi extensions and agent configuration.
 
 ```
 .
-└── extensions/
-    ├── freehand-like.md
-    ├── freehand-like.ts
-    ├── gitleaks-guard.ts
-    └── litellm.ts
+├── extensions/
+│   ├── lib/
+│   │   └── litellm-router.ts
+│   ├── freehand-like.md
+│   ├── freehand-like.ts
+│   ├── gitleaks-guard.ts
+│   └── litellm.ts
+├── tests/
+│   ├── litellm-router.test.ts
+│   └── litellm-router-cli.test.ts
+├── package.json
+└── README.md
 ```
 
 ## Extensions
@@ -132,7 +139,7 @@ Restart Pi or `/reload`, then select `/model litellm/auto` (or `pi --model litel
 - Only catalog models on the shortlist qualify; a transcript containing images requires a model advertised as image-capable. With one eligible model, routing is local. Otherwise, on a timeout (5 seconds), bad response or network failure, the router uses the configured fallback **only if eligible**. Cancellation stops the request. A tool continuation stays on the chosen model or fails if it can no longer handle the transcript.
 - The interactive status line and `/litellm status` show the last selected model and whether it was a fallback. At $0.10 per million decision input tokens, 500 input tokens cost $0.00005 in addition to execution. Actual savings depend on the shortlist and workload.
 
-To run the offline router tests (Node 24+ and Pi CLI on `PATH`): `node --test tests/litellm-router*test.*`.
+To run the offline router tests (Node 24+ and Pi CLI on `PATH`): `npm test` (or `node --test tests/*.test.ts`).
 
 Environment-only setup is supported too:
 

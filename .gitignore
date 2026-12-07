@@ -1,1 +1,12 @@
-docs/
+node_modules/
+.DS_Store
+*.log
+.pi/
+
+# Planning, review, and spec artifacts
+plans/
+review/
+specs/
+docs/plans/
+docs/review/
+docs/specs/

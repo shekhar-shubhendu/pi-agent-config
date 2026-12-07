@@ -1,0 +1,16 @@
+{
+  "name": "pi-agent-config",
+  "version": "0.1.0",
+  "description": "Pi extensions and agent configuration",
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "extensions/freehand-like.ts",
+      "extensions/gitleaks-guard.ts",
+      "extensions/litellm.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.ts"
+  }
+}
