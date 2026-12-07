@@ -7,8 +7,10 @@ Pi extensions and agent configuration.
 ```
 .
 └── extensions/
+    ├── freehand-like.md
     ├── freehand-like.ts
-    └── gitleaks-guard.ts
+    ├── gitleaks-guard.ts
+    └── litellm.ts
 ```
 
 ## Extensions
@@ -23,8 +25,11 @@ It makes Pi behave like Microsoft's [FreeHand](https://github.com/microsoft/Free
 - leaves the model with a single `bash` tool plus a `context` tool
 - the `context` tool lets the model inspect or prune its own conversation history
 - adds a per-turn meter line the model can see (context tokens, cost, elapsed time)
+- keeps the session's skills and MCP servers available in the minimal prompt
 - relies on automatic compaction being disabled in `.pi/settings.json`
 - toggles at runtime with `/freehand`, `/freehand on`, `/freehand off`, or `/freehand status`
+
+The base prompt lives in `extensions/freehand-like.md`. Edit it and run `/reload` to pick up changes.
 
 The toggle is per-session and in memory. A new session starts with FreeHand mode enabled.
 
@@ -52,6 +57,51 @@ Prerequisites:
 
 - install the `gitleaks` CLI and make sure it is on `PATH`
 - if gitleaks is installed somewhere else, set `GITLEAKS_PATH=/path/to/gitleaks`
+
+### `extensions/litellm.ts`
+
+Connects Pi to any [LiteLLM](https://www.litellm.ai/) gateway and registers its models as a Pi provider.
+
+It:
+
+- reads the gateway URL and the name of the API-key environment variable
+- fetches the model catalog from `<backend-url>/v1/models`
+- stores the catalog in `~/.pi/agent/litellm-models.json`
+- registers a `litellm` provider using the OpenAI-compatible API
+- can refresh the catalog manually or through Pi's model refresh hook
+- never stores the API key itself, only the environment variable name
+
+Configuration is stored in `~/.pi/agent/litellm.json`:
+
+```json
+{
+  "baseUrl": "http://localhost:4000/v1",
+  "apiKeyEnv": "LITELLM_API_KEY",
+  "provider": "litellm",
+  "modelsFile": "litellm-models.json"
+}
+```
+
+Configure and refresh from a Pi session:
+
+```text
+/litellm setup http://localhost:4000 LITELLM_API_KEY
+/litellm refresh
+/litellm status
+```
+
+`/litellm setup` also fetches the catalog immediately. Select the provider's models through `/model` or `pi --model litellm/<model-id>`.
+
+Environment-only setup is supported too:
+
+```sh
+export LITELLM_BASE_URL=http://localhost:4000
+export LITELLM_API_KEY_ENV=MY_LITELLM_KEY
+export MY_LITELLM_KEY=sk-...
+pi
+```
+
+The first session after setup fetches and saves the catalog automatically.
 
 ## Installing in Pi
 
@@ -86,7 +136,8 @@ Run Pi with `-e` for each extension:
 ```sh
 pi \
   -e extensions/freehand-like.ts \
-  -e extensions/gitleaks-guard.ts
+  -e extensions/gitleaks-guard.ts \
+  -e extensions/litellm.ts
 ```
 
 If you are outside the repo, use absolute paths:
@@ -94,7 +145,8 @@ If you are outside the repo, use absolute paths:
 ```sh
 pi \
   -e /path/to/pi-agent-config/extensions/freehand-like.ts \
-  -e /path/to/pi-agent-config/extensions/gitleaks-guard.ts
+  -e /path/to/pi-agent-config/extensions/gitleaks-guard.ts \
+  -e /path/to/pi-agent-config/extensions/litellm.ts
 ```
 
 ### Option C: project-local `.pi/extensions` directory
@@ -121,3 +173,4 @@ pi
 ```
 
 - `gitleaks-guard.ts` needs the `gitleaks` binary unless `GITLEAKS_PATH` points to one.
+- `litellm.ts` writes its config to `~/.pi/agent/litellm.json` and its model cache to `~/.pi/agent/litellm-models.json`. Override the latter with `modelsFile` in the config or `LITELLM_MODELS_FILE`.
