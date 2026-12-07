@@ -1,0 +1,22 @@
+README.md
+  h_38b5217a543620 18-19,48,70-71,106,110,230-231
+extensions/freehand-like.ts
+  h_38b5217a543620 14-15,20-21,35,42-75,271,324,344
+extensions/gitleaks-guard.ts
+  h_38b5217a543620 18-19,22-24,29-63,284,288
+extensions/litellm.ts
+  h_38b5217a543620 34,44,102-143,148-149,154,156,167,377-396,399-402,407,411-419,426-438,458,484-514,547,550
+tests/persistence.test.ts
+  h_38b5217a543620 1-167
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "974ad9fe68869ee4ffa2e9a6caf9deba7f1537f6",
+  "prompts": {},
+  "humans": {
+    "h_38b5217a543620": {
+      "author": "shekhar-shubhendu <9253059+shekhar-shubhendu@users.noreply.github.com>"
+    }
+  }
+}
