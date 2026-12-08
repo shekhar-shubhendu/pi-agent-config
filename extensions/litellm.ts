@@ -19,6 +19,7 @@
  * Configure or refresh from a session:
  *   /litellm setup <backend-url> [api-key-env-var]
  *   /litellm refresh
+ *   /litellm models [images]
  *   /litellm status
  */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -26,6 +27,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ProviderConfig } from "@earendil-works/pi-coding-agent";
 
 import { getApiProvider, lazyStream } from "@earendil-works/pi-ai/compat";
+import { fetchLiteLlmModels, type ChatModel } from "./lib/litellm-models.ts";
 import { createRouter } from "./lib/litellm-router.ts";
 import { formatLiteLlmStatus, type LiteLlmStatusState } from "./lib/status-ui.ts";
 
@@ -34,7 +36,6 @@ const DEFAULT_API_KEY_ENV = "LITELLM_API_KEY";
 const CONFIG_FILE = "litellm.json";
 const SETTINGS_FILE = "settings.json";
 const DEFAULT_MODELS_FILE = "litellm-models.json";
-const FETCH_TIMEOUT_MS = 30_000;
 
 type LiteLlmConfig = {
   baseUrl: string;
@@ -45,17 +46,6 @@ type LiteLlmConfig = {
   model?: string;
 };
 
-type ChatModel = {
-  type?: "chat";
-  id: string;
-  name: string;
-  reasoning: boolean;
-  input: ("text" | "image")[];
-  cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
-  contextWindow: number;
-  maxTokens: number;
-};
-
 type ModelSnapshot = {
   version: 1;
   provider: string;
@@ -63,8 +53,6 @@ type ModelSnapshot = {
   fetchedAt: string;
   models: ChatModel[];
 };
-
-type RawModel = Record<string, unknown>;
 
 function agentFile(name: string): string {
   return isAbsolute(name) ? name : join(getAgentDir(), name);
@@ -179,102 +167,12 @@ function loadSnapshot(config: LiteLlmConfig): ModelSnapshot | undefined {
   return snapshot;
 }
 
-function modelsUrl(baseUrl: string): string {
-  return `${baseUrl.replace(/\/+$/, "")}/models`;
-}
-
-function numberFrom(...values: unknown[]): number | undefined {
-  for (const value of values) {
-    if (typeof value === "number" && Number.isFinite(value)) return value;
-    if (typeof value === "string" && value.trim() && Number.isFinite(Number(value))) return Number(value);
-  }
-  return undefined;
-}
-
-function booleanFrom(...values: unknown[]): boolean {
-  return values.some((value) => value === true || value === "true");
-}
-
-function perMillion(value: unknown): number {
-  const number = numberFrom(value);
-  return number === undefined ? 0 : number * 1_000_000;
-}
-
-function normalizeModel(raw: RawModel): ChatModel | undefined {
-  const info = (raw.model_info ?? raw.modelInfo ?? {}) as RawModel;
-  const params = (raw.litellm_params ?? raw.litellmParams ?? {}) as RawModel;
-  const id = String(raw.id ?? raw.model_name ?? raw.modelName ?? raw.model ?? "").trim();
-  if (!id) return undefined;
-  const name = String(raw.model_name ?? raw.modelName ?? info.display_name ?? info.displayName ?? id);
-  const contextWindow = numberFrom(
-    info.max_input_tokens,
-    info.maxInputTokens,
-    info.max_tokens,
-    info.maxTokens,
-    raw.max_input_tokens,
-    params.max_input_tokens,
-  ) ?? 128_000;
-  const maxTokens = numberFrom(
-    info.max_output_tokens,
-    info.maxOutputTokens,
-    info.max_tokens,
-    info.maxTokens,
-    raw.max_output_tokens,
-    params.max_output_tokens,
-  ) ?? 8_192;
-  const multimodal = booleanFrom(
-    info.supports_vision,
-    info.supportsVision,
-    info.supports_image_input,
-    raw.supports_vision,
-  );
-  return {
-    type: "chat",
-    id,
-    name,
-    reasoning: booleanFrom(info.supports_reasoning, info.supportsReasoning, raw.supports_reasoning),
-    input: multimodal ? ["text", "image"] : ["text"],
-    cost: {
-      input: perMillion(info.input_cost_per_token ?? info.inputCostPerToken),
-      output: perMillion(info.output_cost_per_token ?? info.outputCostPerToken),
-      cacheRead: perMillion(info.cache_read_input_token_cost ?? info.cacheReadInputTokenCost),
-      cacheWrite: perMillion(info.cache_creation_input_token_cost ?? info.cacheCreationInputTokenCost),
-    },
-    contextWindow: Math.max(1, Math.floor(contextWindow)),
-    maxTokens: Math.max(1, Math.floor(maxTokens)),
-  };
-}
-
 async function fetchModels(config: LiteLlmConfig, signal?: AbortSignal): Promise<ChatModel[]> {
-  const key = process.env[config.apiKeyEnv];
-  const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
-  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  const response = await fetch(modelsUrl(config.baseUrl), {
-    headers: key ? { Authorization: `Bearer ${key}`, Accept: "application/json" } : { Accept: "application/json" },
-    signal: combined,
-  });
-  if (!response.ok) {
-    const body = (await response.text()).slice(0, 300).replace(/\s+/g, " ");
-    throw new Error(`LiteLLM ${response.status} ${response.statusText}${body ? `: ${body}` : ""}`);
-  }
-  const payload = (await response.json()) as Record<string, unknown> | RawModel[];
-  const rawModels = Array.isArray(payload)
-    ? payload
-    : Array.isArray(payload.data)
-      ? (payload.data as RawModel[])
-      : Array.isArray(payload.models)
-        ? (payload.models as RawModel[])
-        : [];
-  const seen = new Set<string>();
-  const models: ChatModel[] = [];
-  for (const raw of rawModels) {
-    if (!raw || typeof raw !== "object") continue;
-    const model = normalizeModel(raw as RawModel);
-    if (!model || seen.has(model.id)) continue;
-    seen.add(model.id);
-    models.push(model);
-  }
-  return models.sort((a, b) => a.id.localeCompare(b.id));
+  return fetchLiteLlmModels(config.baseUrl, process.env[config.apiKeyEnv], signal);
+}
+
+function imageModelCount(list: readonly ChatModel[]): number {
+  return list.filter((m) => m.input.includes("image")).length;
 }
 
 function saveSnapshot(config: LiteLlmConfig, models: ChatModel[]): void {
@@ -427,8 +325,12 @@ export default function (pi: ExtensionAPI) {
     getArgumentCompletions: (prefix) => {
       const parts = prefix.trimStart().split(/\s+/);
       if (parts.length <= 1) {
-        const matches = ["setup", "refresh", "status", "model"].filter((value) => value.startsWith(parts[0] ?? ""));
+        const matches = ["setup", "refresh", "status", "model", "models"].filter((value) => value.startsWith(parts[0] ?? ""));
         return matches.length > 0 ? matches.map((value) => ({ value, label: value })) : null;
+      }
+      if (parts[0]?.toLowerCase() === "models") {
+        const subPrefix = parts[1] ?? "";
+        return "images".startsWith(subPrefix) ? [{ value: "models images", label: "images" }] : null;
       }
       if (parts[0]?.toLowerCase() === "model") {
         const subPrefix = parts[1] ?? "";
@@ -470,7 +372,7 @@ export default function (pi: ExtensionAPI) {
           const fetched = await refresh();
           register();
           ctx.ui.notify(
-            `LiteLLM configured: ${fetched.length} model(s) from ${config.baseUrl}. Saved to ${snapshotPath(config)}.`,
+            `LiteLLM configured: ${fetched.length} model(s) (${imageModelCount(fetched)} with image support) from ${config.baseUrl}. Saved to ${snapshotPath(config)}.`,
             "info",
           );
         } catch (error) {
@@ -523,7 +425,7 @@ export default function (pi: ExtensionAPI) {
           const fetched = await refresh();
           register();
           ctx.ui.notify(
-            `LiteLLM refreshed: ${fetched.length} model(s). Saved to ${snapshotPath(config)}.`,
+            `LiteLLM refreshed: ${fetched.length} model(s) (${imageModelCount(fetched)} with image support). Saved to ${snapshotPath(config)}.`,
             "info",
           );
         } catch (error) {
@@ -532,8 +434,46 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
+      if (action === "models") {
+        if (!config) {
+          ctx.ui.notify("LiteLLM is not configured. Run /litellm setup <backend-url> [api-key-env-var].", "warning");
+          return;
+        }
+        const filter = parts[1]?.toLowerCase();
+        if (filter && filter !== "images" && filter !== "image") {
+          ctx.ui.notify('Usage: /litellm models [images]', "warning");
+          return;
+        }
+        const onlyImages = filter === "images" || filter === "image";
+        const list = onlyImages ? models.filter((m) => m.input.includes("image")) : models;
+        if (list.length === 0) {
+          ctx.ui.notify(
+            onlyImages
+              ? "No LiteLLM models report image support. Run /litellm refresh to update metadata."
+              : "No LiteLLM models cached. Run /litellm refresh.",
+            "info",
+          );
+          return;
+        }
+        const summary = list
+          .map((m) => {
+            const tags: string[] = [];
+            if (m.input.includes("image")) tags.push("image");
+            if (m.reasoning) tags.push("reasoning");
+            return tags.length > 0 ? `${m.id} [${tags.join(", ")}]` : m.id;
+          })
+          .join(", ");
+        ctx.ui.notify(
+          onlyImages
+            ? `LiteLLM image-capable models (${list.length}/${models.length}): ${summary}`
+            : `LiteLLM models (${list.length}, ${imageModelCount(list)} image-capable): ${summary}`,
+          "info",
+        );
+        return;
+      }
+
       if (action !== "status") {
-        ctx.ui.notify(`Unknown /litellm action "${action}". Use setup, refresh, or status.`, "warning");
+        ctx.ui.notify(`Unknown /litellm action "${action}". Use setup, refresh, model, models, or status.`, "warning");
         return;
       }
 
@@ -548,7 +488,7 @@ export default function (pi: ExtensionAPI) {
       const fetchedAt = snapshot?.fetchedAt ? `, fetched ${snapshot.fetchedAt}` : ", never fetched";
       const persistedModel = config.model ? `; persisted model: ${config.model}` : "";
       ctx.ui.notify(
-        `LiteLLM provider "${activeProvider}" → ${config.baseUrl}; ${models.length} model(s)${fetchedAt}; ` +
+        `LiteLLM provider "${activeProvider}" → ${config.baseUrl}; ${models.length} model(s) (${imageModelCount(models)} image-capable)${fetchedAt}; ` +
           `${config.apiKeyEnv} is ${keyPresent}; models file ${snapshotPath(config)}${persistedModel}.` +
           (lastRoute ? ` Last auto route: ${lastRoute}.` : ""),
         "info",

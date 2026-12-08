@@ -8,17 +8,20 @@ Pi extensions and agent configuration.
 .
 ├── extensions/
 │   ├── lib/
+│   │   ├── image-attachments.ts
 │   │   ├── litellm-router.ts
 │   │   ├── reviewer.ts
 │   │   └── status-ui.ts
 │   ├── freehand-like.md
 │   ├── freehand-like.ts
 │   ├── gitleaks-guard.ts
+│   ├── image-attachments.ts
 │   ├── litellm.ts
 │   ├── reviewer.md
 │   └── reviewer.ts
 ├── tests/
 │   ├── gitleaks-guard.test.ts
+│   ├── image-attachments.test.ts
 │   ├── litellm-router.test.ts
 │   ├── litellm-router-cli.test.ts
 │   ├── persistence.test.ts
@@ -98,7 +101,7 @@ Connects Pi to any [LiteLLM](https://www.litellm.ai/) gateway and registers its 
 It:
 
 - reads the gateway URL and the name of the API-key environment variable
-- fetches the model catalog from `<backend-url>/v1/models`
+- fetches the model catalog from `<backend-url>/v1/models` and enriches capabilities (`supports_vision`, `supports_reasoning`), token limits, and pricing from `/model/info` and `/model_group/info` when available
 - stores the catalog in `~/.pi/agent/litellm-models.json`
 - registers a `litellm` provider using the OpenAI-compatible API
 - can refresh the catalog manually or through Pi's model refresh hook
@@ -121,6 +124,7 @@ Configure and refresh from a Pi session:
 /litellm setup http://localhost:4000 LITELLM_API_KEY
 /litellm refresh
 /litellm model [model-id]
+/litellm models [images]
 /litellm status
 ```
 
@@ -203,6 +207,19 @@ Usage from a Pi session:
 ```
 
 When invoked via `/review` in interactive sessions, the reviewer runs in the background so you can continue chatting while it works (use `/review cancel` to stop it). When it finishes, the review output is posted into the session transcript (without triggering an extra turn) so you can inspect it immediately or ask the main agent to fix findings.
+
+### `extensions/image-attachments.ts`
+
+Turns pasted, drag-dropped, or clipboard-provided images into first-class `ImageContent` attachments in Pi conversations.
+
+It:
+
+- automatically replaces pasted or drag-dropped image paths/URLs in the editor with clean placeholders like `[#image 1]`, `[#image 2]` and stores the images in memory immediately
+- lets you delete any `[#image N]` placeholder from the editor text before sending to drop that image
+- sends your text with the placeholder(s) plus the attached `ImageContent` blocks on submit
+- renders submitted images back into the conversation transcript so you can confirm what was attached
+- checks if the active model supports images before sending; for text-only models, converts image blocks to base64 data URI text blocks
+- supports clipboard paste via `ctrl+shift+v`, `/paste-image [prompt]`, or `[clipboard]` token
 
 ## Installing in Pi
 

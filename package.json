@@ -8,7 +8,8 @@
       "extensions/freehand-like.ts",
       "extensions/gitleaks-guard.ts",
       "extensions/litellm.ts",
-      "extensions/reviewer.ts"
+      "extensions/reviewer.ts",
+      "extensions/image-attachments.ts"
     ]
   },
   "scripts": {
