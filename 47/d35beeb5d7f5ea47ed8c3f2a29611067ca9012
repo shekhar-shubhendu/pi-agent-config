@@ -1,0 +1,40 @@
+README.md
+  h_38b5217a543620 11-13,17-19,21,24-26,34,37-40,176-206,241-242,251-252,261,281
+extensions/freehand-like.ts
+  h_38b5217a543620 30,355
+extensions/gitleaks-guard.ts
+  h_38b5217a543620 30,367
+extensions/lib/reviewer.ts
+  h_38b5217a543620 1-954
+extensions/lib/status-ui.ts
+  h_38b5217a543620 1-172
+extensions/litellm.ts
+  h_38b5217a543620 30,350-355
+extensions/reviewer.md
+  h_38b5217a543620 1-13
+extensions/reviewer.ts
+  h_38b5217a543620 1-1054
+package.json
+  h_38b5217a543620 10-11
+tests/gitleaks-guard.test.ts
+  h_38b5217a543620 10,15,48,98
+tests/litellm-router-cli.test.ts
+  h_38b5217a543620 10,16,31,59,61,63-64,66,68-69
+tests/persistence.test.ts
+  h_38b5217a543620 10,14,28,98-99,105,109,112,147-148,153,156,159,162,165,196-197
+tests/reviewer-cli.test.ts
+  h_38b5217a543620 1-576
+tests/reviewer.test.ts
+  h_38b5217a543620 1-460
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "47d35beeb5d7f5ea47ed8c3f2a29611067ca9012",
+  "prompts": {},
+  "humans": {
+    "h_38b5217a543620": {
+      "author": "shekhar-shubhendu <9253059+shekhar-shubhendu@users.noreply.github.com>"
+    }
+  }
+}
