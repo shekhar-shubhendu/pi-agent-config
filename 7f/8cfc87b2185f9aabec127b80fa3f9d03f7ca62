@@ -1,0 +1,22 @@
+README.md
+  h_38b5217a543620 9-12,16,30-31,233-275,307,318
+bin/install.mjs
+  h_38b5217a543620 1-171
+bin/lib/installer.mjs
+  h_38b5217a543620 1-184
+package.json
+  h_38b5217a543620 6-8
+tests/installer.test.ts
+  h_38b5217a543620 1-256
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "7f8cfc87b2185f9aabec127b80fa3f9d03f7ca62",
+  "prompts": {},
+  "humans": {
+    "h_38b5217a543620": {
+      "author": "shekhar-shubhendu <9253059+shekhar-shubhendu@users.noreply.github.com>"
+    }
+  }
+}
