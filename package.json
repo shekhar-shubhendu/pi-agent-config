@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "description": "Pi extensions and agent configuration",
   "type": "module",
+  "bin": {
+    "pi-agent-config": "bin/install.mjs"
+  },
   "pi": {
     "extensions": [
       "extensions/freehand-like.ts",

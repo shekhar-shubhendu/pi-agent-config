@@ -6,9 +6,14 @@ Pi extensions and agent configuration.
 
 ```
 .
+├── bin/
+│   ├── lib/
+│   │   └── installer.mjs
+│   └── install.mjs
 ├── extensions/
 │   ├── lib/
 │   │   ├── image-attachments.ts
+│   │   ├── litellm-models.ts
 │   │   ├── litellm-router.ts
 │   │   ├── reviewer.ts
 │   │   └── status-ui.ts
@@ -22,6 +27,8 @@ Pi extensions and agent configuration.
 ├── tests/
 │   ├── gitleaks-guard.test.ts
 │   ├── image-attachments.test.ts
+│   ├── installer.test.ts
+│   ├── litellm-models.test.ts
 │   ├── litellm-router.test.ts
 │   ├── litellm-router-cli.test.ts
 │   ├── persistence.test.ts
@@ -223,7 +230,49 @@ It:
 
 ## Installing in Pi
 
-### Option A: install this repo as a Pi package
+### Install a single extension
+
+Use the built-in CLI via `npx` to enable only the extension(s) you want in Pi's `settings.json` (global `~/.pi/agent/settings.json` by default, or `.pi/settings.json` with `-l`/`--local`). Pi will automatically fetch the package and load only the selected extension(s) on next start or `/reload`:
+
+```sh
+# FreeHand-like mode
+npx github:shekhar-shubhendu/pi-agent-config freehand-like
+
+# Gitleaks secret guard
+npx github:shekhar-shubhendu/pi-agent-config gitleaks-guard
+
+# LiteLLM provider & auto-router
+npx github:shekhar-shubhendu/pi-agent-config litellm
+
+# Background code reviewer
+npx github:shekhar-shubhendu/pi-agent-config reviewer
+
+# Image attachments
+npx github:shekhar-shubhendu/pi-agent-config image-attachments
+```
+
+You can also combine or manage selections:
+
+```sh
+# Install multiple extensions at once
+npx github:shekhar-shubhendu/pi-agent-config gitleaks-guard reviewer
+
+# Replace any previously selected extensions with only this one
+npx github:shekhar-shubhendu/pi-agent-config --only freehand-like
+
+# Remove one extension
+npx github:shekhar-shubhendu/pi-agent-config --remove gitleaks-guard
+
+# Install project-locally (.pi/settings.json)
+npx github:shekhar-shubhendu/pi-agent-config -l image-attachments
+
+# List available extensions
+npx github:shekhar-shubhendu/pi-agent-config --list
+```
+
+Running the command again for another extension merges it additively with your existing selection.
+
+### Option A: install all extensions as a Pi package
 
 From a git remote:
 
@@ -255,6 +304,7 @@ Run Pi with `-e` for each extension:
 pi \
   -e extensions/freehand-like.ts \
   -e extensions/gitleaks-guard.ts \
+  -e extensions/image-attachments.ts \
   -e extensions/litellm.ts \
   -e extensions/reviewer.ts
 ```
@@ -265,6 +315,7 @@ If you are outside the repo, use absolute paths:
 pi \
   -e /path/to/pi-agent-config/extensions/freehand-like.ts \
   -e /path/to/pi-agent-config/extensions/gitleaks-guard.ts \
+  -e /path/to/pi-agent-config/extensions/image-attachments.ts \
   -e /path/to/pi-agent-config/extensions/litellm.ts \
   -e /path/to/pi-agent-config/extensions/reviewer.ts
 ```
