@@ -1,0 +1,28 @@
+README.md
+  h_38b5217a543620 11,18,24,104,127,211-223
+extensions/image-attachments.ts
+  h_38b5217a543620 1-264
+extensions/lib/image-attachments.ts
+  h_38b5217a543620 1-704
+extensions/lib/litellm-models.ts
+  h_38b5217a543620 1-272
+extensions/litellm.ts
+  h_38b5217a543620 22,30,170-171,174-175,328,331-334,375,428,437-474,476,491
+package.json
+  h_38b5217a543620 11-12
+tests/image-attachments.test.ts
+  h_38b5217a543620 1-368
+tests/litellm-models.test.ts
+  h_38b5217a543620 1-247
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "fa5c7adbdf3c2d32c368a4cfaaabe353b78a61b1",
+  "prompts": {},
+  "humans": {
+    "h_38b5217a543620": {
+      "author": "shekhar-shubhendu <9253059+shekhar-shubhendu@users.noreply.github.com>"
+    }
+  }
+}
