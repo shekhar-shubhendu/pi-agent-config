@@ -1,0 +1,460 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  formatLiteLlmStatus,
+  formatReviewerStatusPill,
+  formatToggleStatus,
+  stripAnsi,
+  type StatusTheme,
+} from "../extensions/lib/status-ui.ts";
+import {
+  buildReviewPrompt,
+  extractForwardedExtensionArgs,
+  findCodeReviewSkill,
+  formatReviewerStatus,
+  formatReviewModelDisplay,
+  loadPersistedReviewerModel,
+  parseReviewCommand,
+  resolveReviewerModelSpec,
+  REVIEWER_SUBAGENT_ENV,
+  runReviewSubagent,
+  savePersistedReviewerModel,
+  stripFrontmatter,
+  type SkillSummary,
+} from "../extensions/lib/reviewer.ts";
+
+test("persists and clears reviewer model in settings.json without clobbering other keys", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-reviewer-settings-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "settings.json");
+
+  assert.equal(loadPersistedReviewerModel(file), undefined);
+
+  await writeFile(file, JSON.stringify({ freehand: true, gitleaks: false }, null, 2));
+  savePersistedReviewerModel(file, "anthropic/claude-opus-4-6");
+  assert.equal(loadPersistedReviewerModel(file), "anthropic/claude-opus-4-6");
+
+  const saved = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
+  assert.equal(saved.freehand, true);
+  assert.equal(saved.gitleaks, false);
+  assert.deepEqual(saved.reviewer, { model: "anthropic/claude-opus-4-6" });
+
+  // Clear model and verify empty reviewer block is removed cleanly.
+  savePersistedReviewerModel(file, undefined);
+  assert.equal(loadPersistedReviewerModel(file), undefined);
+  const cleared = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
+  assert.equal(cleared.freehand, true);
+  assert.equal("reviewer" in cleared, false);
+
+  // Tolerates hand-edited string value.
+  await writeFile(file, JSON.stringify({ reviewer: "openai/o3" }));
+  assert.equal(loadPersistedReviewerModel(file), "openai/o3");
+});
+
+test("resolves reviewer model specs across provider/id, bare id, ambiguity, and auth status", () => {
+  const available = [
+    { provider: "anthropic", id: "claude-opus-4-6" },
+    { provider: "litellm", id: "claude-opus-4-6" },
+    { provider: "openrouter", id: "anthropic/claude-sonnet-4" },
+    { provider: "openai", id: "o3" },
+  ];
+  const all = [...available, { provider: "google", id: "gemini-2.5-pro" }];
+
+  assert.deepEqual(resolveReviewerModelSpec("anthropic/claude-opus-4-6", available, all), {
+    ok: true,
+    spec: "anthropic/claude-opus-4-6",
+    provider: "anthropic",
+    id: "claude-opus-4-6",
+    authConfigured: true,
+  });
+
+  // Unique bare id
+  assert.deepEqual(resolveReviewerModelSpec("o3", available, all), {
+    ok: true,
+    spec: "openai/o3",
+    provider: "openai",
+    id: "o3",
+    authConfigured: true,
+  });
+
+  // Model ID containing a slash
+  assert.deepEqual(resolveReviewerModelSpec("anthropic/claude-sonnet-4", available, all), {
+    ok: true,
+    spec: "openrouter/anthropic/claude-sonnet-4",
+    provider: "openrouter",
+    id: "anthropic/claude-sonnet-4",
+    authConfigured: true,
+  });
+
+  // Ambiguous bare id
+  const ambiguous = resolveReviewerModelSpec("claude-opus-4-6", available, all);
+  assert.equal(ambiguous.ok, false);
+  assert.match(ambiguous.error, /Ambiguous/);
+  assert.match(ambiguous.error, /anthropic\/claude-opus-4-6/);
+  assert.match(ambiguous.error, /litellm\/claude-opus-4-6/);
+
+  // Known model without configured auth
+  assert.deepEqual(resolveReviewerModelSpec("gemini-2.5-pro", available, all), {
+    ok: true,
+    spec: "google/gemini-2.5-pro",
+    provider: "google",
+    id: "gemini-2.5-pro",
+    authConfigured: false,
+  });
+
+  // Unknown model with suggestions
+  const missing = resolveReviewerModelSpec("opus", available, all);
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /not found/);
+  assert.match(missing.error, /claude-opus-4-6/);
+});
+
+test("parses /review command actions without misinterpreting filenames starting with model", () => {
+  assert.deepEqual(parseReviewCommand(""), { type: "interactive" });
+  assert.deepEqual(parseReviewCommand("   "), { type: "interactive" });
+  assert.deepEqual(parseReviewCommand("status"), { type: "status" });
+  assert.deepEqual(parseReviewCommand("help"), { type: "help" });
+  assert.deepEqual(parseReviewCommand("--help"), { type: "help" });
+  assert.deepEqual(parseReviewCommand("model"), { type: "model-interactive" });
+  assert.deepEqual(parseReviewCommand("model clear"), { type: "model-clear" });
+  assert.deepEqual(parseReviewCommand("model default"), { type: "model-clear" });
+  assert.deepEqual(parseReviewCommand("model anthropic/claude-opus-4-6"), {
+    type: "model-set",
+    spec: "anthropic/claude-opus-4-6",
+  });
+  assert.deepEqual(parseReviewCommand("model.ts"), { type: "review", target: "model.ts" });
+  assert.deepEqual(parseReviewCommand("models/user.ts check validation"), {
+    type: "review",
+    target: "models/user.ts check validation",
+  });
+  assert.deepEqual(parseReviewCommand("pr 42 focus on auth"), {
+    type: "review",
+    target: "pr 42 focus on auth",
+  });
+});
+
+test("finds code-review skills accurately without false positives from unrelated skills", () => {
+  const unrelated: SkillSummary[] = [
+    {
+      name: "good-css",
+      description: "Use whenever you write, edit or review styles in any form.",
+      filePath: "/skills/good-css/SKILL.md",
+      baseDir: "/skills/good-css",
+      scope: "user",
+    },
+    {
+      name: "slo-optimize",
+      description: "Analyzes Grafana SLO timeline trends: objective tuning, alerting sensitivity review.",
+      filePath: "/skills/slo-optimize/SKILL.md",
+      baseDir: "/skills/slo-optimize",
+      scope: "user",
+    },
+    {
+      name: "plan-orchestrator",
+      description: "Orchestrate full plan execution with per-slice code review and final changeset review.",
+      filePath: "/skills/plan-orchestrator/SKILL.md",
+      baseDir: "/skills/plan-orchestrator",
+      scope: "user",
+    },
+    {
+      name: "ripwire-security-scan",
+      description: "Security review: vet an untrusted SKILL.md or audit untrusted input paths.",
+      filePath: "/skills/ripwire-security-scan/SKILL.md",
+      baseDir: "/skills/ripwire-security-scan",
+      scope: "user",
+    },
+  ];
+  assert.equal(findCodeReviewSkill(unrelated), undefined);
+
+  const userCodeReview: SkillSummary = {
+    name: "code-review",
+    description: "Run a structured code review after finishing work on an issue.",
+    filePath: "/user/skills/code-review/SKILL.md",
+    baseDir: "/user/skills/code-review",
+    scope: "user",
+  };
+  const projectCodeReview: SkillSummary = {
+    name: "code-review",
+    description: "Project-specific code review checklist.",
+    filePath: "/repo/.pi/skills/code-review/SKILL.md",
+    baseDir: "/repo/.pi/skills/code-review",
+    scope: "project",
+  };
+
+  assert.equal(findCodeReviewSkill([...unrelated, userCodeReview])?.filePath, userCodeReview.filePath);
+  assert.equal(
+    findCodeReviewSkill([...unrelated, userCodeReview, projectCodeReview])?.filePath,
+    projectCodeReview.filePath,
+  );
+
+  const customPrSkill: SkillSummary = {
+    name: "team-pr-review",
+    description: "Reviews pull requests according to team standards.",
+    filePath: "/repo/.agents/skills/team-pr-review/SKILL.md",
+    baseDir: "/repo/.agents/skills/team-pr-review",
+    scope: "project",
+  };
+  assert.equal(findCodeReviewSkill([...unrelated, customPrSkill])?.name, "team-pr-review");
+});
+
+test("builds target-specific prompts and prefers code-review skill over fallback prompt", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-reviewer-prompt-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const fallback = "FALLBACK_GUIDELINES_SENTINEL";
+
+  const staged = buildReviewPrompt({ target: "staged check error handling", basePrompt: fallback });
+  assert.equal(staged.useFallbackSystemPrompt, true);
+  assert.match(staged.taskPrompt, /git diff --cached/);
+  assert.match(staged.taskPrompt, /check error handling/);
+  assert.match(staged.taskPrompt, /FALLBACK_GUIDELINES_SENTINEL/);
+
+  const pr = buildReviewPrompt({ target: "pr #123 security focus", basePrompt: fallback });
+  assert.match(pr.taskPrompt, /gh pr view 123/);
+  assert.match(pr.taskPrompt, /gh pr diff 123/);
+  assert.match(pr.taskPrompt, /security focus/);
+
+  const commitRange = buildReviewPrompt({ target: "commit main..HEAD", focus: "API compat", basePrompt: fallback });
+  assert.match(commitRange.taskPrompt, /git diff main\.\.HEAD/);
+  assert.match(commitRange.taskPrompt, /API compat/);
+
+  // With a code-review skill installed, embed skill content (frontmatter stripped) and skip fallback prompt.
+  const skillDir = join(dir, "code-review");
+  await mkdir(skillDir, { recursive: true });
+  const skillFile = join(skillDir, "SKILL.md");
+  await writeFile(
+    skillFile,
+    "---\nname: code-review\ndescription: Structured code review\n---\n\n# Custom Code Review Skill\nFollow pipeline.md.\n",
+  );
+
+  const withSkill = buildReviewPrompt({
+    target: "unstaged",
+    basePrompt: fallback,
+    reviewSkill: {
+      name: "code-review",
+      description: "Structured code review",
+      filePath: skillFile,
+      baseDir: skillDir,
+    },
+  });
+  assert.equal(withSkill.useFallbackSystemPrompt, false);
+  assert.match(withSkill.taskPrompt, /<skill name="code-review"/);
+  assert.match(withSkill.taskPrompt, /# Custom Code Review Skill/);
+  assert.doesNotMatch(withSkill.taskPrompt, /name: code-review\ndescription:/);
+  assert.doesNotMatch(withSkill.taskPrompt, /FALLBACK_GUIDELINES_SENTINEL/);
+  assert.equal(stripFrontmatter("---\na: 1\n---\n\nbody"), "body");
+});
+
+test("extracts forwarded extension and skill CLI arguments and formats footer status", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-reviewer-argv-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const extFile = join(dir, "ext.ts");
+  await writeFile(extFile, "export default function () {}");
+
+  const forwarded = extractForwardedExtensionArgs(
+    ["node", "pi", "-ne", "-e", "ext.ts", "--extension=/abs/other.ts", "-ns", "--skill", "ext.ts"],
+    dir,
+  );
+  assert.deepEqual(forwarded, ["--no-extensions", "-e", extFile, "-e", "/abs/other.ts", "--no-skills", "--skill", extFile]);
+
+  assert.equal(formatReviewerStatus(undefined, 0), "Reviewer: session");
+  assert.equal(formatReviewerStatus("anthropic/claude-opus-4-6", 0), "Reviewer: claude-opus-4-6");
+  assert.equal(formatReviewerStatus("anthropic/claude-opus-4-6", 1), "Reviewer: reviewing…");
+  assert.equal(formatReviewerStatus("anthropic/claude-opus-4-6", 2), "Reviewer: reviewing (2)…");
+
+  // Routed auto models show the chosen model in footer status and model display.
+  assert.equal(formatReviewModelDisplay("litellm/auto", "litellm/auto", true), "auto");
+  assert.equal(formatReviewModelDisplay("litellm/auto", "litellm/claude-sonnet-4", true), "auto → claude-sonnet-4");
+  assert.equal(formatReviewModelDisplay("litellm/claude-sonnet-4", "litellm/claude-sonnet-4", false), "claude-sonnet-4");
+
+  assert.equal(
+    formatReviewerStatus("litellm/auto", 1, [{ requestedModel: "litellm/auto", resolvedModel: "litellm/auto", isRouterModel: true }]),
+    "Reviewer: reviewing (auto)…",
+  );
+  assert.equal(
+    formatReviewerStatus("litellm/auto", 1, [{ requestedModel: "litellm/auto", resolvedModel: "litellm/claude-sonnet-4", isRouterModel: true }]),
+    "Reviewer: reviewing (auto → claude-sonnet-4)…",
+  );
+  assert.equal(
+    formatReviewerStatus("litellm/auto", 2, [
+      { requestedModel: "litellm/auto", resolvedModel: "litellm/claude-sonnet-4", isRouterModel: true },
+      { requestedModel: "litellm/auto", resolvedModel: "litellm/claude-sonnet-4", isRouterModel: true },
+    ]),
+    "Reviewer: reviewing (2 · auto → claude-sonnet-4)…",
+  );
+
+  // Cancel command parsing does not hijack free-form targets starting with cancel/stop.
+  assert.deepEqual(parseReviewCommand("cancel"), { type: "cancel" });
+  assert.deepEqual(parseReviewCommand("stop"), { type: "cancel" });
+  assert.deepEqual(parseReviewCommand("cancel src/foo.ts"), { type: "review", target: "cancel src/foo.ts" });
+});
+
+test("runReviewSubagent streams NDJSON events, sets recursion guard env, and supports abort", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-reviewer-run-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const fakePi = join(dir, "fake-pi.mjs");
+  await writeFile(
+    fakePi,
+    `
+    const args = process.argv.slice(2);
+    const guard = process.env.${REVIEWER_SUBAGENT_ENV};
+    if (args.includes("--model")) {
+      const idx = args.indexOf("--model");
+      const model = args[idx + 1];
+      const msg = {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "mock",
+          model,
+          stopReason: "stop",
+          usage: { input: 120, output: 45, cacheRead: 0, cacheWrite: 0, totalTokens: 165, cost: { total: 0.002 } },
+          content: [{ type: "text", text: "Verdict: Approve (guard=" + guard + ", model=" + model + ")" }],
+        },
+      };
+      process.stdout.write(JSON.stringify(msg) + "\\n");
+    }
+    `,
+  );
+
+  const updates: number[] = [];
+  const res = await runReviewSubagent({
+    target: "staged",
+    basePrompt: "Review carefully.",
+    cwd: dir,
+    model: "mock/reviewer-1",
+    piCommand: { command: process.execPath, args: [fakePi] },
+    onUpdate: (snap) => updates.push(snap.usage.turns),
+  });
+
+  assert.equal(res.status, "completed");
+  assert.equal(res.usage.turns, 1);
+  assert.equal(res.usage.input, 120);
+  assert.equal(res.usage.output, 45);
+  assert.match(res.output, /guard=1/);
+  assert.match(res.output, /model=mock\/reviewer-1/);
+  assert.ok(updates.length >= 2);
+
+  // Pre-aborted signal returns aborted immediately without spawning.
+  const ac = new AbortController();
+  ac.abort();
+  const aborted = await runReviewSubagent({
+    target: "staged",
+    basePrompt: "Review carefully.",
+    cwd: dir,
+    signal: ac.signal,
+    piCommand: { command: process.execPath, args: [fakePi] },
+  });
+  assert.equal(aborted.status, "aborted");
+
+  // Missing cwd fails cleanly.
+  const badCwd = await runReviewSubagent({
+    target: "staged",
+    basePrompt: "Review carefully.",
+    cwd: join(dir, "does-not-exist"),
+    piCommand: { command: process.execPath, args: [fakePi] },
+  });
+  assert.equal(badCwd.status, "failed");
+  assert.match(badCwd.errorMessage ?? "", /does not exist/);
+});
+
+test("runReviewSubagent captures routed model on message_start and does not hang on leaked child stdout", { timeout: 15000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-reviewer-routed-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const fakePi = join(dir, "fake-pi-routed.mjs");
+  await writeFile(
+    fakePi,
+    `
+    import { spawn } from "node:child_process";
+    // Emit message_start with the concrete model picked by a router before message_end.
+    process.stdout.write(JSON.stringify({
+      type: "message_start",
+      message: { role: "assistant", provider: "litellm", model: "picked-model", content: [] },
+    }) + "\\n");
+
+    // Spawn a descendant that inherits stdout/stderr and sleeps to simulate a leaked MCP/child process.
+    const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
+      stdio: ["ignore", 1, 2],
+    });
+    sleeper.unref();
+
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "litellm",
+          model: "picked-model",
+          stopReason: "stop",
+          usage: { input: 50, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 70, cost: { total: 0.001 } },
+          content: [{ type: "text", text: "Verdict: Approve" }],
+        },
+      }) + "\\n");
+      process.exit(0);
+    }, 30);
+    `,
+  );
+
+  const seenModels: Array<{ turns: number; model: string | undefined }> = [];
+  const res = await runReviewSubagent({
+    target: "staged",
+    basePrompt: "Review carefully.",
+    cwd: dir,
+    model: "litellm/auto",
+    piCommand: { command: process.execPath, args: [fakePi] },
+    postExitCloseGraceMs: 100,
+    onUpdate: (snap) => seenModels.push({ turns: snap.usage.turns, model: snap.model }),
+  });
+
+  assert.equal(res.status, "completed");
+  assert.equal(res.requestedModel, "litellm/auto");
+  assert.equal(res.model, "litellm/picked-model");
+  assert.ok(
+    seenModels.some((entry) => entry.turns === 0 && entry.model === "litellm/picked-model"),
+    `expected routed model update on message_start before message_end, got: ${JSON.stringify(seenModels)}`,
+  );
+});
+
+test("status-ui formats themed pills cleanly for FreeHand, Gitleaks, LiteLLM, and Reviewer", () => {
+  const mockTheme: StatusTheme = {
+    fg: (color, text) => `<fg:${color}>${text}</fg>`,
+    bg: (color, text) => `<bg:${color}>${text}</bg>`,
+    bold: (text) => `<b>${text}</b>`,
+  };
+  const stripTags = (s: string) => s.replace(/<\/?[^>]+>/g, "").trim();
+
+  const fhOn = formatToggleStatus(mockTheme, "FreeHand", true);
+  assert.equal(stripTags(fhOn), "● FreeHand on");
+  assert.match(fhOn, /<bg:toolPendingBg>/);
+  assert.match(fhOn, /<fg:success>●<\/fg>/);
+
+  const fhOff = formatToggleStatus(mockTheme, "FreeHand", false);
+  assert.equal(stripTags(fhOff), "○ FreeHand off");
+  assert.match(fhOff, /<fg:dim>○<\/fg>/);
+
+  const llmRouted = formatLiteLlmStatus(mockTheme, { kind: "routed", id: "gemini-3-flash", fallback: false });
+  assert.equal(stripTags(llmRouted), "⇄ LiteLLM auto → gemini-3-flash");
+  assert.match(llmRouted, /<fg:accent>auto<\/fg>/);
+
+  const llmFallback = formatLiteLlmStatus(mockTheme, { kind: "routed", id: "claude-sonnet", fallback: true });
+  assert.equal(stripTags(llmFallback), "⇄ LiteLLM auto → claude-sonnet (fallback)");
+  assert.match(llmFallback, /<bg:searchMatchBg>/);
+  assert.match(llmFallback, /<fg:warning>\(fallback\)<\/fg>/);
+
+  const revIdle = formatReviewerStatusPill(mockTheme, "litellm/auto", 0);
+  assert.equal(stripTags(revIdle), "◎ Reviewer auto");
+
+  const revActive = formatReviewerStatusPill(mockTheme, "litellm/auto", 1, [
+    { requestedModel: "litellm/auto", resolvedModel: "litellm/claude-opus-4", isRouterModel: true },
+  ]);
+  assert.equal(stripTags(revActive), "◉ Reviewer reviewing (auto → claude-opus-4)…");
+  assert.match(revActive, /<bg:customMessageBg>/);
+  assert.match(revActive, /<fg:warning>◉<\/fg>/);
+
+  assert.equal(stripAnsi("\x1b[38;5;2mhello\x1b[39m"), "hello");
+});

@@ -7,10 +7,11 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { spawn } from 'node:child_process';
+import { stripAnsi } from '../extensions/lib/status-ui.ts';
 
 test('Freehand, Gitleaks, and LiteLLM selections are persisted across sessions', { timeout: 30000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'pi-persist-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {}));
 
   const server = createServer(async (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
@@ -24,7 +25,7 @@ test('Freehand, Gitleaks, and LiteLLM selections are persisted across sessions',
     res.end(`data: ${JSON.stringify(sse)}\n\ndata: [DONE]\n\n`);
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.close());
+  t.after(() => { server.closeAllConnections(); server.close(); });
 
   const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
   const provider = 'persist-test';
@@ -94,21 +95,21 @@ test('Freehand, Gitleaks, and LiteLLM selections are persisted across sessions',
 
     const statuses = new Set<string>();
     await until((e) => {
-      if (e.method === 'setStatus') statuses.add(String(e.statusText));
-      return ['FreeHand: on', 'Gitleaks: on', 'LiteLLM: model-1'].every((x) => statuses.has(x));
+      if (e.method === 'setStatus') statuses.add(stripAnsi(String(e.statusText ?? '')).trim());
+      return ['● FreeHand on', '● Gitleaks on', '● LiteLLM model-1'].every((x) => statuses.has(x));
     });
 
     const send = (msg: unknown) => rpc.stdin.write(JSON.stringify(msg) + '\n');
     await checkTools(send, until, ['bash', 'context'], ['read', 'edit', 'write']);
     send({ type: 'prompt', message: '/freehand off' });
-    await until((e) => e.statusText === 'FreeHand: off');
+    await until((e) => stripAnsi(String(e.statusText ?? '')).trim() === '○ FreeHand off');
     await checkTools(send, until, ['bash', 'read', 'edit', 'write'], ['context']);
 
     send({ type: 'prompt', message: '/gitleaks off' });
-    await until((e) => e.statusText === 'Gitleaks: off');
+    await until((e) => stripAnsi(String(e.statusText ?? '')).trim() === '○ Gitleaks off');
 
     send({ type: 'set_model', provider, modelId: 'model-2' });
-    await until((e) => e.statusText === 'LiteLLM: model-2');
+    await until((e) => stripAnsi(String(e.statusText ?? '')).trim() === '● LiteLLM model-2');
 
     rpc.kill();
   }
@@ -143,25 +144,25 @@ test('Freehand, Gitleaks, and LiteLLM selections are persisted across sessions',
 
     const statuses = new Set<string>();
     await until((e) => {
-      if (e.method === 'setStatus') statuses.add(String(e.statusText));
-      return ['FreeHand: off', 'Gitleaks: off', 'LiteLLM: model-2'].every((x) => statuses.has(x));
+      if (e.method === 'setStatus') statuses.add(stripAnsi(String(e.statusText ?? '')).trim());
+      return ['○ FreeHand off', '○ Gitleaks off', '● LiteLLM model-2'].every((x) => statuses.has(x));
     });
 
     const send = (msg: unknown) => rpc.stdin.write(JSON.stringify(msg) + '\n');
     send({ type: 'prompt', message: '/litellm model model-1' });
-    await until((e) => e.statusText === 'LiteLLM: model-1');
+    await until((e) => stripAnsi(String(e.statusText ?? '')).trim() === '● LiteLLM model-1');
 
     send({ type: 'prompt', message: '/freehand on' });
-    await until((e) => e.statusText === 'FreeHand: on');
+    await until((e) => stripAnsi(String(e.statusText ?? '')).trim() === '● FreeHand on');
     await checkTools(send, until, ['bash', 'context'], ['read', 'edit', 'write']);
     send({ type: 'prompt', message: '/freehand off' });
-    await until((e) => e.statusText === 'FreeHand: off');
+    await until((e) => stripAnsi(String(e.statusText ?? '')).trim() === '○ FreeHand off');
     await checkTools(send, until, ['bash', 'read'], ['edit', 'write', 'context']);
     send({ type: 'prompt', message: '/freehand on' });
-    await until((e) => e.statusText === 'FreeHand: on');
+    await until((e) => stripAnsi(String(e.statusText ?? '')).trim() === '● FreeHand on');
 
     send({ type: 'prompt', message: '/gitleaks on' });
-    await until((e) => e.statusText === 'Gitleaks: on');
+    await until((e) => stripAnsi(String(e.statusText ?? '')).trim() === '● Gitleaks on');
 
     rpc.kill();
   }
@@ -192,8 +193,8 @@ test('Freehand, Gitleaks, and LiteLLM selections are persisted across sessions',
 
     const statuses = new Set<string>();
     await until((e) => {
-      if (e.method === 'setStatus') statuses.add(String(e.statusText));
-      return ['FreeHand: on', 'Gitleaks: on', 'LiteLLM: model-1'].every((x) => statuses.has(x));
+      if (e.method === 'setStatus') statuses.add(stripAnsi(String(e.statusText ?? '')).trim());
+      return ['● FreeHand on', '● Gitleaks on', '● LiteLLM model-1'].every((x) => statuses.has(x));
     });
 
     rpc.kill();

@@ -27,6 +27,7 @@ import {
   type NormalizedBuildSystemPromptOptions,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { formatToggleStatus } from "./lib/status-ui.ts";
 
 // FreeHand's model-facing prompt lives beside this extension so it can be edited
 // without touching the harness code. `/reload` picks up changes.
@@ -351,7 +352,7 @@ export default function (pi: ExtensionAPI) {
   registerContextTool(enabled ? "direct" : "hidden");
 
   function updateStatus(ctx: ExtensionContext) {
-    if (ctx.hasUI) ctx.ui.setStatus("freehand", `FreeHand: ${enabled ? "on" : "off"}`);
+    if (ctx.hasUI) ctx.ui.setStatus("freehand", formatToggleStatus(ctx.ui.theme, "FreeHand", enabled));
   }
   pi.on("session_start", (_event, ctx) => {
     if (enabled) applyFreeHandTools();

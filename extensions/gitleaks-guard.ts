@@ -27,6 +27,7 @@ import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { formatToggleStatus } from "./lib/status-ui.ts";
 
 const GITLEAKS = process.env.GITLEAKS_PATH?.trim() || "gitleaks";
 const SCAN_TIMEOUT_MS = 10_000;
@@ -363,7 +364,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   function updateStatus(ctx: ExtensionContext) {
-    if (ctx.hasUI) ctx.ui.setStatus("gitleaks", `Gitleaks: ${enabled ? "on" : "off"}`);
+    if (ctx.hasUI) ctx.ui.setStatus("gitleaks", formatToggleStatus(ctx.ui.theme, "Gitleaks", enabled));
   }
   pi.on("session_start", (_event, ctx) => updateStatus(ctx));
 

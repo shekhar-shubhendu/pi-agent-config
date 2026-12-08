@@ -8,15 +8,22 @@ Pi extensions and agent configuration.
 .
 ├── extensions/
 │   ├── lib/
-│   │   └── litellm-router.ts
+│   │   ├── litellm-router.ts
+│   │   ├── reviewer.ts
+│   │   └── status-ui.ts
 │   ├── freehand-like.md
 │   ├── freehand-like.ts
 │   ├── gitleaks-guard.ts
-│   └── litellm.ts
+│   ├── litellm.ts
+│   ├── reviewer.md
+│   └── reviewer.ts
 ├── tests/
+│   ├── gitleaks-guard.test.ts
 │   ├── litellm-router.test.ts
 │   ├── litellm-router-cli.test.ts
-│   └── persistence.test.ts
+│   ├── persistence.test.ts
+│   ├── reviewer.test.ts
+│   └── reviewer-cli.test.ts
 ├── package.json
 └── README.md
 ```
@@ -24,10 +31,13 @@ Pi extensions and agent configuration.
 ## Extensions
 
 In the interactive footer, each loaded extension reports its state, for example:
-`FreeHand: on  Gitleaks: off  LiteLLM: auto → selected-model`.
+`● FreeHand on`  `○ Gitleaks off`  `⇄ LiteLLM auto → selected-model`  `◎ Reviewer claude-opus-4-6` (styled as theme-aware pills).
 The first two follow `/freehand` and `/gitleaks`; `on` means enabled, not that a scan passed.
 LiteLLM shows `auto` until the router picks a model, the model ID for a manual selection,
-or `inactive` when using another provider. These indicators do not trigger scans or API calls.
+or `inactive` when using another provider. Reviewer shows the configured reviewer model ID,
+`session` when inheriting the active session model, or `reviewing…` (`reviewing (auto → selected-model)…`
+when routed via `litellm/auto`) while a review subagent is running.
+These indicators do not trigger scans or API calls.
 
 ### `extensions/freehand-like.ts`
 
@@ -163,6 +173,37 @@ pi
 
 The first session after setup fetches and saves the catalog automatically.
 
+### `extensions/reviewer.ts`
+
+Adds a `/review` slash command and a model-callable `review` tool that launch an isolated, read-only reviewer subagent.
+
+It:
+
+- lets you configure and persist the reviewer model across sessions in `~/.pi/agent/settings.json` under `"reviewer": { "model": "<provider>/<id>" }` (defaults to the active session model when unset)
+- launches a separate `pi` subagent process (`--mode json -p --no-session --tools read,grep,find,ls,bash`) with an isolated context window
+- automatically detects and follows any installed code-review skill (such as `code-review`) loaded in the session; falls back to `extensions/reviewer.md` only when no code-review skill is present
+- exposes a `review` tool so the active model can request an independent review of its own work
+- prevents recursive reviewer invocations inside the reviewer subagent
+
+Usage from a Pi session:
+
+```text
+/review                        # interactive target picker
+/review staged [notes]         # staged git changes
+/review unstaged [notes]       # unstaged working tree changes
+/review uncommitted [notes]    # all uncommitted changes (alias: diff)
+/review pr [#|url] [notes]     # pull request (current branch or specified PR)
+/review branch [base] [notes]  # current branch diff against base branch
+/review commit [ref] [notes]   # specific commit or range (default: HEAD)
+/review <anything>             # free-form review target / instructions
+/review model [query|id]       # open searchable model picker (or set directly)
+/review model clear            # reset to active session model
+/review cancel                 # cancel active background review(s)
+/review status                 # show configured model and active review skill
+```
+
+When invoked via `/review` in interactive sessions, the reviewer runs in the background so you can continue chatting while it works (use `/review cancel` to stop it). When it finishes, the review output is posted into the session transcript (without triggering an extra turn) so you can inspect it immediately or ask the main agent to fix findings.
+
 ## Installing in Pi
 
 ### Option A: install this repo as a Pi package
@@ -197,7 +238,8 @@ Run Pi with `-e` for each extension:
 pi \
   -e extensions/freehand-like.ts \
   -e extensions/gitleaks-guard.ts \
-  -e extensions/litellm.ts
+  -e extensions/litellm.ts \
+  -e extensions/reviewer.ts
 ```
 
 If you are outside the repo, use absolute paths:
@@ -206,7 +248,8 @@ If you are outside the repo, use absolute paths:
 pi \
   -e /path/to/pi-agent-config/extensions/freehand-like.ts \
   -e /path/to/pi-agent-config/extensions/gitleaks-guard.ts \
-  -e /path/to/pi-agent-config/extensions/litellm.ts
+  -e /path/to/pi-agent-config/extensions/litellm.ts \
+  -e /path/to/pi-agent-config/extensions/reviewer.ts
 ```
 
 ### Option C: project-local `.pi/extensions` directory
@@ -215,7 +258,7 @@ For a single project, copy the files into the project-local extension directory 
 
 ```sh
 mkdir -p .pi/extensions
-cp /path/to/pi-agent-config/extensions/*.ts .pi/extensions/
+cp /path/to/pi-agent-config/extensions/*.ts /path/to/pi-agent-config/extensions/*.md .pi/extensions/
 cp -R /path/to/pi-agent-config/extensions/lib .pi/extensions/
 pi
 ```
@@ -235,4 +278,4 @@ pi
 
 - `gitleaks-guard.ts` needs the `gitleaks` binary unless `GITLEAKS_PATH` points to one.
 - `litellm.ts` writes its gateway config to `~/.pi/agent/litellm.json` and its model cache to `~/.pi/agent/litellm-models.json`. Override the latter with `modelsFile` in the config or `LITELLM_MODELS_FILE`.
-- Persistence across sessions for FreeHand mode (`freehand`), Gitleaks guard (`gitleaks`), and LiteLLM model selection (`litellm.model`, `defaultProvider`, `defaultModel`) is stored directly in Pi's global `~/.pi/agent/settings.json`.
+- Persistence across sessions for FreeHand mode (`freehand`), Gitleaks guard (`gitleaks`), LiteLLM model selection (`litellm.model`, `defaultProvider`, `defaultModel`), and reviewer model selection (`reviewer.model`) is stored directly in Pi's global `~/.pi/agent/settings.json`.

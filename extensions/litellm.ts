@@ -27,6 +27,7 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ProviderCon
 
 import { getApiProvider, lazyStream } from "@earendil-works/pi-ai/compat";
 import { createRouter } from "./lib/litellm-router.ts";
+import { formatLiteLlmStatus, type LiteLlmStatusState } from "./lib/status-ui.ts";
 
 const PROVIDER_ID = "litellm";
 const DEFAULT_API_KEY_ENV = "LITELLM_API_KEY";
@@ -346,11 +347,12 @@ export default function (pi: ExtensionAPI) {
   function showSelection(ctx: ExtensionContext, model = ctx.model) {
     showRoute = undefined;
     if (!ctx.hasUI) return;
-    const status = (text: string) => ctx.ui.setStatus("litellm-router", `LiteLLM: ${text}`);
-    if (!config || model?.provider !== activeProvider) return status("inactive");
-    if (model.api !== `litellm-router:${activeProvider}`) return status(model.id);
-    status("auto");
-    showRoute = (id, reason) => status(`auto → ${id}${reason === "fallback" ? " (fallback)" : ""}`);
+    const status = (state: LiteLlmStatusState) =>
+      ctx.ui.setStatus("litellm-router", formatLiteLlmStatus(ctx.ui.theme, state));
+    if (!config || model?.provider !== activeProvider) return status({ kind: "inactive" });
+    if (model.api !== `litellm-router:${activeProvider}`) return status({ kind: "model", id: model.id });
+    status({ kind: "auto" });
+    showRoute = (id, reason) => status({ kind: "routed", id, fallback: reason === "fallback" });
   }
 
   const refresh = async (signal?: AbortSignal): Promise<ChatModel[]> => {

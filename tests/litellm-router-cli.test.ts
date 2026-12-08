@@ -7,12 +7,13 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { execFile, spawn } from 'node:child_process';
+import { stripAnsi } from '../extensions/lib/status-ui.ts';
 import { promisify } from 'node:util';
 
 // Requires the Pi CLI on PATH. No live gateway, credentials or user extensions.
 test('Pi registers auto, dispatches the full chat to the choice, and bypasses decisions for manual models', {timeout:20000}, async t => {
   const dir = await mkdtemp(join(tmpdir(),'pi-router-'));
-  t.after(()=>rm(dir,{recursive:true,force:true}));
+  t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:50}).catch(()=>{}));
   const requests = [];
   const server = createServer(async (req,res) => {
     if (req.method !== 'POST') { res.writeHead(404); return res.end(); }
@@ -27,7 +28,7 @@ test('Pi registers auto, dispatches the full chat to the choice, and bypasses de
     res.end(`data: ${JSON.stringify(sse)}\n\ndata: [DONE]\n\n`);
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  t.after(()=>server.close());
+  t.after(()=>{server.closeAllConnections();server.close();});
   const baseUrl=`http://127.0.0.1:${server.address().port}/v1`, provider='router-test';
   const models=['a','b'].map(id=>({id,name:id,reasoning:false,input:['text'],cost:{input:1,output:1,cacheRead:0,cacheWrite:0},contextWindow:32768,maxTokens:4096}));
   const config={baseUrl,provider,apiKeyEnv:'MOCK_ROUTER_KEY',router:{enabled:true,candidates:models.map(m=>({id:m.id,description:m.name})),fallback:'b'}};
@@ -55,16 +56,17 @@ test('Pi registers auto, dispatches the full chat to the choice, and bypasses de
       if(check(JSON.parse(line.value))) return;
     }
   }
+  const plainStatus=e=>stripAnsi(String(e.statusText??'')).trim();
   const statuses=new Set();
-  await until(e=>{if(e.method==='setStatus') statuses.add(e.statusText); return ['FreeHand: on','Gitleaks: on','LiteLLM: auto'].every(x=>statuses.has(x));});
+  await until(e=>{if(e.method==='setStatus') statuses.add(plainStatus(e)); return ['● FreeHand on','● Gitleaks on','⇄ LiteLLM auto'].every(x=>statuses.has(x));});
   const send=msg=>rpc.stdin.write(JSON.stringify(msg)+'\n');
-  for(const [cmd,status] of [['freehand','FreeHand: off'],['gitleaks','Gitleaks: off']]) {
-    send({type:'prompt',message:`/${cmd} off`}); await until(e=>e.statusText===status);
+  for(const [cmd,status] of [['freehand','○ FreeHand off'],['gitleaks','○ Gitleaks off']]) {
+    send({type:'prompt',message:`/${cmd} off`}); await until(e=>plainStatus(e)===status);
   }
-  send({type:'prompt',message:'test footer route'}); await until(e=>e.statusText==='LiteLLM: auto → a');
+  send({type:'prompt',message:'test footer route'}); await until(e=>plainStatus(e)==='⇄ LiteLLM auto → a');
   await until(e=>e.type==='agent_end');
-  send({type:'set_model',provider,modelId:'b'}); await until(e=>e.statusText==='LiteLLM: b');
-  send({type:'set_model',provider,modelId:'auto'}); await until(e=>e.statusText==='LiteLLM: auto');
+  send({type:'set_model',provider,modelId:'b'}); await until(e=>plainStatus(e)==='● LiteLLM b');
+  send({type:'set_model',provider,modelId:'auto'}); await until(e=>plainStatus(e)==='⇄ LiteLLM auto');
   config.router.enabled=false; await save('litellm.json',config);
   assert.doesNotMatch((await run('--list-models',provider)).stdout,/\bauto\b/);
 });

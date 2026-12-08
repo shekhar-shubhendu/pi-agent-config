@@ -7,11 +7,12 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { spawn } from 'node:child_process';
+import { stripAnsi } from '../extensions/lib/status-ui.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 
 test('Gitleaks guard blocks a prompt containing a detected secret', { timeout: 30000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pi-gitleaks-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {}));
 
   const fakeGitleaks = join(dir, 'fake-gitleaks');
   await writeFile(fakeGitleaks, `#!/bin/sh
@@ -44,7 +45,7 @@ esac
     res.end(`data: ${JSON.stringify(sse)}\n\ndata: [DONE]\n\n`);
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.close());
+  t.after(() => { server.closeAllConnections(); server.close(); });
 
   const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
   const provider = 'gitleaks-test';
@@ -94,7 +95,7 @@ esac
     }
   }
 
-  await until((event) => event.method === 'setStatus' && event.statusText === 'Gitleaks: on');
+  await until((event) => event.method === 'setStatus' && stripAnsi(String(event.statusText ?? '')).trim() === '● Gitleaks on');
   const send = (message: unknown) => pi.stdin.write(`${JSON.stringify(message)}\n`);
 
   send({ type: 'prompt', message: 'clean request' });
