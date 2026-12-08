@@ -24,10 +24,11 @@
  */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ProviderConfig } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ProviderConfig, type RetrySettings } from "@earendil-works/pi-coding-agent";
 
 import { getApiProvider, lazyStream } from "@earendil-works/pi-ai/compat";
 import { fetchLiteLlmModels, type ChatModel } from "./lib/litellm-models.ts";
+import { DEFAULT_LITELLM_RETRY_POLICY, retryDelaysFromPolicy } from "./lib/litellm-retry.ts";
 import { createRouter } from "./lib/litellm-router.ts";
 import { formatLiteLlmStatus, type LiteLlmStatusState } from "./lib/status-ui.ts";
 
@@ -167,8 +168,17 @@ function loadSnapshot(config: LiteLlmConfig): ModelSnapshot | undefined {
   return snapshot;
 }
 
-async function fetchModels(config: LiteLlmConfig, signal?: AbortSignal): Promise<ChatModel[]> {
-  return fetchLiteLlmModels(config.baseUrl, process.env[config.apiKeyEnv], signal);
+function litellmRetryDelays(retry: RetrySettings | undefined): number[] {
+  return retryDelaysFromPolicy({
+    enabled: retry?.enabled ?? DEFAULT_LITELLM_RETRY_POLICY.enabled,
+    maxRetries: retry?.maxRetries ?? DEFAULT_LITELLM_RETRY_POLICY.maxRetries,
+    baseDelayMs: retry?.baseDelayMs ?? DEFAULT_LITELLM_RETRY_POLICY.baseDelayMs,
+    maxAgentDelayMs: retry?.maxAgentDelayMs ?? DEFAULT_LITELLM_RETRY_POLICY.maxAgentDelayMs,
+  });
+}
+
+async function fetchModels(config: LiteLlmConfig, signal?: AbortSignal, retryDelays?: readonly number[]): Promise<ChatModel[]> {
+  return fetchLiteLlmModels(config.baseUrl, process.env[config.apiKeyEnv], signal, undefined, retryDelays);
 }
 
 function imageModelCount(list: readonly ChatModel[]): number {
@@ -255,7 +265,7 @@ export default function (pi: ExtensionAPI) {
 
   const refresh = async (signal?: AbortSignal): Promise<ChatModel[]> => {
     if (!config) throw new Error("LiteLLM is not configured. Run /litellm setup <url> [api-key-env-var].");
-    const fetched = await fetchModels(config, signal);
+    const fetched = await fetchModels(config, signal, litellmRetryDelays(pi.getSettings().retry));
     saveSnapshot(config, fetched);
     models = fetched;
     snapshot = loadSnapshot(config);

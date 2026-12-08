@@ -9,6 +9,8 @@ export type ChatModel = {
   maxTokens: number;
 };
 
+import { fetchWithRetry, retryDelaysFromPolicy, DEFAULT_LITELLM_RETRY_POLICY } from "./litellm-retry.ts";
+
 export type RawModel = Record<string, unknown>;
 
 const FETCH_TIMEOUT_MS = 30_000;
@@ -232,6 +234,7 @@ export async function fetchLiteLlmModels(
   apiKey?: string,
   signal?: AbortSignal,
   request: typeof fetch = fetch,
+  retryDelays: readonly number[] = retryDelaysFromPolicy(DEFAULT_LITELLM_RETRY_POLICY),
 ): Promise<ChatModel[]> {
   const cleanBase = baseUrl.replace(/\/+$/, "");
   const rootBase = cleanBase.replace(/\/v1$/, "");
@@ -243,7 +246,11 @@ export async function fetchLiteLlmModels(
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
 
   const [response, initialInfoResult, groupResult] = await Promise.all([
-    request(`${cleanBase}/models`, { headers, signal: combined }),
+    fetchWithRetry(request, `${cleanBase}/models`, { headers }, {
+      signal,
+      timeoutMs: FETCH_TIMEOUT_MS,
+      delays: retryDelays,
+    }),
     fetchOptionalRawModels(`${cleanBase}/model/info`, headers, combined, request),
     fetchOptionalRawModels(`${rootBase}/model_group/info`, headers, combined, request),
   ]);

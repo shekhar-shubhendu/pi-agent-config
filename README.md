@@ -108,7 +108,7 @@ Connects Pi to any [LiteLLM](https://www.litellm.ai/) gateway and registers its 
 It:
 
 - reads the gateway URL and the name of the API-key environment variable
-- fetches the model catalog from `<backend-url>/v1/models` and enriches capabilities (`supports_vision`, `supports_reasoning`), token limits, and pricing from `/model/info` and `/model_group/info` when available
+- fetches the model catalog from `<backend-url>/v1/models` and enriches capabilities (`supports_vision`, `supports_reasoning`), token limits, and pricing from `/model/info` and `/model_group/info` when available; transient gateway errors (408, 429, and 5xx) are retried using Pi's native `settings.retry` exponential backoff (`baseDelayMs × 2^(attempt−1)`, capped at `maxAgentDelayMs`) before failing
 - stores the catalog in `~/.pi/agent/litellm-models.json`
 - registers a `litellm` provider using the OpenAI-compatible API
 - can refresh the catalog manually or through Pi's model refresh hook
