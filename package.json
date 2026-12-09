@@ -12,7 +12,8 @@
       "extensions/gitleaks-guard.ts",
       "extensions/litellm.ts",
       "extensions/reviewer.ts",
-      "extensions/image-attachments.ts"
+      "extensions/image-attachments.ts",
+      "extensions/advisor.ts"
     ]
   },
   "scripts": {

@@ -170,3 +170,25 @@ export function formatReviewerStatusPill(
     `${t.fg("mdLink", "◎")} ${t.fg("muted", "Reviewer")} ${t.fg("text", label)}`,
   );
 }
+
+export function formatAdvisorStatusPill(
+  theme: Theme | StatusTheme | undefined,
+  enabled: boolean,
+  modelLabel: string,
+  hasError = false,
+): string {
+  const t = resolveTheme(theme);
+  if (!enabled) {
+    return formatStatusPill(
+      t,
+      "toolPendingBg",
+      `${t.fg("dim", "○")} ${t.fg("dim", "Advisor")} ${t.fg("dim", "off")}`,
+    );
+  }
+  const warning = hasError ? ` ${t.fg("warning", "⚠")}` : "";
+  return formatStatusPill(
+    t,
+    "toolPendingBg",
+    `${t.fg("accent", "◎")} ${t.fg("muted", "Advisor")} ${t.fg("text", modelLabel)}${warning}`,
+  );
+}

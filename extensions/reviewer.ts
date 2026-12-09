@@ -20,11 +20,8 @@ import { join, resolve } from "node:path";
 import {
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
-  DynamicBorder,
   getAgentDir,
   getMarkdownTheme,
-  keyHint,
-  rawKeyHint,
   truncateHead,
   type ExtensionAPI,
   type ExtensionCommandContext,
@@ -32,17 +29,7 @@ import {
   type ModelRegistry,
   type Skill,
 } from "@earendil-works/pi-coding-agent";
-import {
-  Box,
-  Container,
-  fuzzyFilter,
-  getSelectPageIndex,
-  Input,
-  Markdown,
-  Spacer,
-  Text,
-  type Focusable,
-} from "@earendil-works/pi-tui";
+import { Box, Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
   buildReviewFailureText,
@@ -63,6 +50,7 @@ import {
   type ReviewRunResult,
   type SkillSummary,
 } from "./lib/reviewer.ts";
+import { selectModel, type ModelPick } from "./lib/model-picker.ts";
 import { formatReviewerStatusPill } from "./lib/status-ui.ts";
 
 const SETTINGS_FILE = "settings.json";
@@ -159,217 +147,13 @@ function truncateModelOutput(output: string): string {
   return body.content ? `${body.content}\n\n${notice}` : notice;
 }
 
-interface SelectableModelItem {
-  spec: string | undefined;
-  id: string;
-  provider?: string;
-  name?: string;
-  authConfigured: boolean;
-  searchText: string;
-}
-
-type ReviewerModelPick = { cancelled: true } | { cancelled: false; spec: string | undefined; authConfigured: boolean };
-
-function buildSelectableModelItems(
-  registry: ModelRegistry,
-  currentSpec: string | undefined,
-): SelectableModelItem[] {
-  const available = registry.getAvailable();
-  const availableSet = new Set(available.map((m) => `${m.provider}/${m.id}`));
-  const pool = available.length > 0 ? available : registry.getAll();
-
-  const modelItems: SelectableModelItem[] = pool.map((m) => {
-    const spec = `${m.provider}/${m.id}`;
-    const distinctName = m.name && m.name !== m.id ? m.name : undefined;
-    return {
-      spec,
-      id: m.id,
-      provider: m.provider,
-      name: distinctName,
-      authConfigured: availableSet.has(spec),
-      searchText: `${m.id} ${m.provider} ${spec} ${distinctName ?? ""}`.trim(),
-    };
-  });
-
-  modelItems.sort((a, b) => {
-    if (a.spec === currentSpec && b.spec !== currentSpec) return -1;
-    if (a.spec !== currentSpec && b.spec === currentSpec) return 1;
-    const provCmp = (a.provider ?? "").localeCompare(b.provider ?? "");
-    if (provCmp !== 0) return provCmp;
-    return a.id.localeCompare(b.id);
-  });
-
-  const sessionDefaultItem: SelectableModelItem = {
-    spec: undefined,
-    id: "(Use session default)",
-    authConfigured: true,
-    searchText: "default session inherit reset clear",
-  };
-
-  return [sessionDefaultItem, ...modelItems];
-}
-
-async function selectReviewerModel(
+function selectReviewerModel(
   ctx: ExtensionCommandContext,
   currentSpec: string | undefined,
   initialQuery = "",
-): Promise<ReviewerModelPick> {
-  const items = buildSelectableModelItems(ctx.modelRegistry, currentSpec);
-
-  if (ctx.mode !== "tui") {
-    const filtered = initialQuery.trim()
-      ? fuzzyFilter(items, initialQuery.trim(), (item) => item.searchText)
-      : items;
-    const list = filtered.length > 0 ? filtered : items;
-    const optionMap = new Map<string, SelectableModelItem>();
-    const labels: string[] = [];
-    for (const item of list) {
-      const base = item.spec ?? item.id;
-      const label = item.spec === currentSpec ? `${base} (current)` : base;
-      optionMap.set(label, item);
-      labels.push(label);
-    }
-    const chosen = await ctx.ui.select("Select reviewer model", labels);
-    if (!chosen) return { cancelled: true };
-    const item = optionMap.get(chosen);
-    if (!item) return { cancelled: true };
-    return { cancelled: false, spec: item.spec, authConfigured: item.authConfigured };
-  }
-
-  const MAX_VISIBLE = 10;
-  return await ctx.ui.custom<ReviewerModelPick>((tui, theme, keybindings, done) => {
-    class ReviewerModelSelector extends Container implements Focusable {
-      readonly capturesViewportInput = true;
-      private readonly searchInput = new Input();
-      private readonly listContainer = new Container();
-      private filtered: SelectableModelItem[] = items;
-      private selectedIndex = Math.max(0, items.findIndex((item) => item.spec === currentSpec));
-      private _focused = false;
-
-      constructor() {
-        super();
-        this.addChild(new DynamicBorder());
-        this.addChild(new Spacer(1));
-        this.addChild(new Text(theme.fg("accent", theme.bold("Select reviewer model")), 1, 0));
-        this.addChild(new Spacer(1));
-        if (initialQuery) this.searchInput.setValue(initialQuery);
-        this.searchInput.onSubmit = () => this.confirmSelection();
-        this.addChild(this.searchInput);
-        this.addChild(new Spacer(1));
-        this.addChild(this.listContainer);
-        this.addChild(new Spacer(1));
-        this.addChild(
-          new Text(
-            rawKeyHint("↑↓", "navigate") +
-              "  " +
-              rawKeyHint("type", "filter") +
-              "  " +
-              keyHint("tui.select.confirm", "select") +
-              "  " +
-              keyHint("tui.select.cancel", "cancel"),
-            1,
-            0,
-          ),
-        );
-        this.addChild(new Spacer(1));
-        this.addChild(new DynamicBorder());
-        this.applyFilter(initialQuery);
-      }
-
-      get focused(): boolean {
-        return this._focused;
-      }
-
-      set focused(value: boolean) {
-        this._focused = value;
-        this.searchInput.focused = value;
-      }
-
-      private updateList(): void {
-        this.listContainer.clear();
-        if (this.filtered.length === 0) {
-          this.listContainer.addChild(new Text(theme.fg("muted", "  No matching models"), 0, 0));
-          return;
-        }
-
-        const startIndex = Math.max(
-          0,
-          Math.min(this.selectedIndex - Math.floor(MAX_VISIBLE / 2), this.filtered.length - MAX_VISIBLE),
-        );
-        const endIndex = Math.min(startIndex + MAX_VISIBLE, this.filtered.length);
-
-        for (let i = startIndex; i < endIndex; i++) {
-          const item = this.filtered[i];
-          const isSelected = i === this.selectedIndex;
-          const isCurrent = item.spec === currentSpec;
-          const cursor = isSelected ? theme.fg("accent", "→ ") : "  ";
-          const currentMarker = isCurrent ? theme.fg("accent", "✓ ") : "  ";
-          const idText = isSelected ? theme.fg("accent", item.id) : item.id;
-          const nameText = item.name ? theme.fg("muted", ` (${item.name})`) : "";
-          const providerBadge = item.provider ? ` ${theme.fg("muted", `[${item.provider}]`)}` : "";
-          this.listContainer.addChild(new Text(`${cursor}${currentMarker}${idText}${nameText}${providerBadge}`, 0, 0));
-        }
-
-        if (startIndex > 0 || endIndex < this.filtered.length) {
-          this.listContainer.addChild(
-            new Text(theme.fg("muted", `  (${this.selectedIndex + 1}/${this.filtered.length})`), 0, 0),
-          );
-        }
-      }
-
-      private applyFilter(query: string): void {
-        const trimmed = query.trim();
-        this.filtered = trimmed ? fuzzyFilter(items, trimmed, (item) => item.searchText) : items;
-        if (trimmed) {
-          this.selectedIndex = 0;
-        } else {
-          const currentIdx = this.filtered.findIndex((item) => item.spec === currentSpec);
-          this.selectedIndex = currentIdx >= 0 ? currentIdx : 0;
-        }
-        this.updateList();
-      }
-
-      private confirmSelection(): void {
-        const item = this.filtered[this.selectedIndex];
-        if (!item) return;
-        done({ cancelled: false, spec: item.spec, authConfigured: item.authConfigured });
-      }
-
-      handleInput(data: string): void {
-        const pageIndex = getSelectPageIndex(keybindings, data, this.selectedIndex, this.filtered.length, MAX_VISIBLE);
-        if (keybindings.matches(data, "tui.select.up")) {
-          if (this.filtered.length === 0) return;
-          this.selectedIndex = this.selectedIndex === 0 ? this.filtered.length - 1 : this.selectedIndex - 1;
-          this.updateList();
-          tui.requestRender();
-        } else if (keybindings.matches(data, "tui.select.down")) {
-          if (this.filtered.length === 0) return;
-          this.selectedIndex = this.selectedIndex === this.filtered.length - 1 ? 0 : this.selectedIndex + 1;
-          this.updateList();
-          tui.requestRender();
-        } else if (pageIndex !== undefined) {
-          if (this.filtered.length === 0) return;
-          this.selectedIndex = pageIndex;
-          this.updateList();
-          tui.requestRender();
-        } else if (keybindings.matches(data, "tui.select.confirm")) {
-          this.confirmSelection();
-        } else if (keybindings.matches(data, "tui.select.cancel")) {
-          done({ cancelled: true });
-        } else {
-          const prev = this.searchInput.getValue();
-          this.searchInput.handleInput(data);
-          const next = this.searchInput.getValue();
-          if (next !== prev) this.applyFilter(next);
-          tui.requestRender();
-        }
-      }
-    }
-
-    return new ReviewerModelSelector();
-  });
+): Promise<ModelPick> {
+  return selectModel(ctx, { title: "Select reviewer model", currentSpec, initialQuery });
 }
-
 function renderHelpText(): string {
   return [
     "Usage:",

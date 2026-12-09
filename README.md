@@ -12,11 +12,15 @@ Pi extensions and agent configuration.
 │   └── install.mjs
 ├── extensions/
 │   ├── lib/
+│   │   ├── advisor.ts
 │   │   ├── image-attachments.ts
 │   │   ├── litellm-models.ts
 │   │   ├── litellm-router.ts
+│   │   ├── model-list.ts
+│   │   ├── model-picker.ts
 │   │   ├── reviewer.ts
 │   │   └── status-ui.ts
+│   ├── advisor.ts
 │   ├── freehand-like.md
 │   ├── freehand-like.ts
 │   ├── gitleaks-guard.ts
@@ -25,6 +29,7 @@ Pi extensions and agent configuration.
 │   ├── reviewer.md
 │   └── reviewer.ts
 ├── tests/
+│   ├── advisor.test.ts
 │   ├── gitleaks-guard.test.ts
 │   ├── image-attachments.test.ts
 │   ├── installer.test.ts
@@ -41,12 +46,13 @@ Pi extensions and agent configuration.
 ## Extensions
 
 In the interactive footer, each loaded extension reports its state, for example:
-`● FreeHand on`  `○ Gitleaks off`  `⇄ LiteLLM auto → selected-model`  `◎ Reviewer claude-opus-4-6` (styled as theme-aware pills).
+`● FreeHand on`  `○ Gitleaks off`  `⇄ LiteLLM auto → selected-model`  `◎ Reviewer claude-opus-4-6`  `◎ Advisor claude-opus-4-6` (styled as theme-aware pills).
 The first two follow `/freehand` and `/gitleaks`; `on` means enabled, not that a scan passed.
 LiteLLM shows `auto` until the router picks a model, the model ID for a manual selection,
 or `inactive` when using another provider. Reviewer shows the configured reviewer model ID,
 `session` when inheriting the active session model, or `reviewing…` (`reviewing (auto → selected-model)…`
-when routed via `litellm/auto`) while a review subagent is running.
+when routed via `litellm/auto`) while a review subagent is running. Advisor shows `off` until
+`/advisor on`, then the advisor model ID (or `session` when it inherits the session model).
 These indicators do not trigger scans or API calls.
 
 ### `extensions/freehand-like.ts`
@@ -215,6 +221,66 @@ Usage from a Pi session:
 
 When invoked via `/review` in interactive sessions, the reviewer runs in the background so you can continue chatting while it works (use `/review cancel` to stop it). When it finishes, the review output is posted into the session transcript (without triggering an extra turn) so you can inspect it immediately or ask the main agent to fix findings.
 
+### `extensions/advisor.ts`
+
+A pair-programming partner for the main agent. Every turn the doer takes is summarized into a
+small digest and sent to a second model with its own context. The advisor answers with at most one
+note, which is injected inline before the doer's next request:
+
+- `[advisor] …` — a quiet aside, cheap to ignore
+- `[advisor · concern] …` — a specific risk with a concrete failure mode; the doer is asked to
+  address it or say why it won't
+- `[advisor · blocker] …` — the turn must not stand; the doer has to resolve it or justify it
+
+The advisor never sees the doer's conversation, only what the doer *did*: the user request, the
+tool calls with their arguments and results (truncated), and the assistant's own words. That is
+what lets it catch what the doer rushed past — a dropped field, a test that was not run, a
+destructive command, a "fixed" that the diff does not support.
+
+It:
+
+- is **off by default**; enable with `/advisor on` (persisted in `~/.pi/agent/settings.json` under
+  `"advisor": { "enabled": true, ... }`)
+- runs its own model, picked with `/advisor model` (the same searchable model picker as `/review
+  model`) or set directly with `/advisor model <provider>/<id>`; when unset it falls back to the
+  active session model
+- calls the model through the provider registry (`ctx.modelRegistry.streamSimple`, with the session
+  id so provider wrappers that decorate requests still apply), so no subagent process is spawned per
+  turn and the advisor keeps its own message history across a run
+- never stalls the doer: the call has a timeout (default 8s), inherits the turn's abort signal,
+  and a failed or slow advisor is silent — the turn proceeds
+- caps itself at 3 notes per user request (configurable), after which notes ride along passively
+  instead of forcing a response, so it cannot loop with its own effect
+- skips the turn that merely answers one of its notes and does not re-raise a note it already gave
+
+Usage:
+
+```text
+/advisor                       # status: on/off, model, min severity, last note, last error
+/advisor on | off              # enable or disable (persisted)
+/advisor model                 # searchable model picker (same one as /review model)
+/advisor model <provider>/<id> # set directly; an unknown spec opens the picker pre-filtered
+/advisor model clear           # inherit the session model
+/advisor min aside|concern|blocker  # drop notes below this severity
+```
+
+Set `PI_ADVISOR_DEBUG=1` to see per-turn decisions on stderr (`skipped`, `severity=…`, `call failed: …`).
+
+Settings live under `"advisor"` in `~/.pi/agent/settings.json`:
+
+```json
+{
+  "advisor": {
+    "enabled": true,
+    "model": "anthropic/claude-opus-4-6",
+    "minSeverity": "aside",
+    "maxNotesPerRun": 3,
+    "timeoutMs": 8000,
+    "maxTokens": 800
+  }
+}
+```
+
 ### `extensions/image-attachments.ts`
 
 Turns pasted, drag-dropped, or clipboard-provided images into first-class `ImageContent` attachments in Pi conversations.
@@ -246,6 +312,9 @@ npx github:shekhar-shubhendu/pi-agent-config litellm
 
 # Background code reviewer
 npx github:shekhar-shubhendu/pi-agent-config reviewer
+
+# Pair-programming advisor
+npx github:shekhar-shubhendu/pi-agent-config advisor
 
 # Image attachments
 npx github:shekhar-shubhendu/pi-agent-config image-attachments

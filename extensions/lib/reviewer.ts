@@ -4,13 +4,14 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
+export {
+  resolveReviewerModelSpec,
+  type ModelCandidate,
+  type ResolveModelResult,
+} from "./model-list.ts";
+
 export const REVIEWER_SUBAGENT_ENV = "PI_REVIEWER_SUBAGENT";
 export const REVIEWER_READ_ONLY_TOOLS = ["read", "grep", "find", "ls", "bash"] as const;
-
-export interface ModelCandidate {
-  provider: string;
-  id: string;
-}
 
 export interface SkillSummary {
   name: string;
@@ -19,10 +20,6 @@ export interface SkillSummary {
   baseDir: string;
   scope?: string;
 }
-
-export type ResolveModelResult =
-  | { ok: true; spec: string; provider: string; id: string; authConfigured: boolean }
-  | { ok: false; error: string };
 
 export type ReviewCommandAction =
   | { type: "interactive" }
@@ -308,64 +305,6 @@ export function formatSkillBlock(skill: SkillSummary): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-function findMatchingModels(spec: string, candidates: readonly ModelCandidate[]): ModelCandidate[] {
-  const exactFull = candidates.filter((m) => `${m.provider}/${m.id}` === spec);
-  if (exactFull.length > 0) return exactFull;
-
-  const lower = spec.toLowerCase();
-  const ciFull = candidates.filter((m) => `${m.provider}/${m.id}`.toLowerCase() === lower);
-  if (ciFull.length > 0) return ciFull;
-
-  const exactId = candidates.filter((m) => m.id === spec);
-  if (exactId.length > 0) return exactId;
-
-  const ciId = candidates.filter((m) => m.id.toLowerCase() === lower);
-  if (ciId.length > 0) return ciId;
-
-  return [];
-}
-
-export function resolveReviewerModelSpec(
-  rawSpec: string,
-  availableModels: readonly ModelCandidate[],
-  allModels: readonly ModelCandidate[] = availableModels,
-): ResolveModelResult {
-  const spec = rawSpec.trim();
-  if (!spec) {
-    return { ok: false, error: "Model specification cannot be empty." };
-  }
-
-  const availableMatches = findMatchingModels(spec, availableModels);
-  if (availableMatches.length === 1) {
-    const m = availableMatches[0];
-    return { ok: true, spec: `${m.provider}/${m.id}`, provider: m.provider, id: m.id, authConfigured: true };
-  }
-  if (availableMatches.length > 1) {
-    const list = availableMatches.map((m) => `${m.provider}/${m.id}`).join(", ");
-    return { ok: false, error: `Ambiguous model "${spec}". Specify provider/model: ${list}` };
-  }
-
-  const allMatches = findMatchingModels(spec, allModels);
-  if (allMatches.length === 1) {
-    const m = allMatches[0];
-    return { ok: true, spec: `${m.provider}/${m.id}`, provider: m.provider, id: m.id, authConfigured: false };
-  }
-  if (allMatches.length > 1) {
-    const list = allMatches.map((m) => `${m.provider}/${m.id}`).join(", ");
-    return { ok: false, error: `Ambiguous model "${spec}". Specify provider/model: ${list}` };
-  }
-
-  const lower = spec.toLowerCase();
-  const pool = availableModels.length > 0 ? availableModels : allModels;
-  const suggestions = pool
-    .map((m) => `${m.provider}/${m.id}`)
-    .filter((full) => full.toLowerCase().includes(lower))
-    .slice(0, 5);
-
-  const hint = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}?` : "";
-  return { ok: false, error: `Model "${spec}" not found in model registry.${hint}` };
 }
 
 export function parseReviewCommand(rawArgs: string): ReviewCommandAction {
