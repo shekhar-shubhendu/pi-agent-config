@@ -66,10 +66,12 @@ It makes Pi behave like Microsoft's [FreeHand](https://github.com/microsoft/Free
 - hides the `read`, `edit`, and `write` tools, leaving `bash` for file operations; turning the mode off restores only the file tools that were active before
 - adds `context` without disabling other tools such as MCP integrations
 - the `context` tool lets the model inspect or prune its own conversation history
-- adds a per-turn meter line the model can see (context tokens, cost, elapsed time)
+- adds a per-turn meter line the model can see: `context 30.4k / 200k (15%)`, turn and run cost, elapsed time, and a prune hint once the window passes 70%
+- `context` supports `list` (per-entry estimated tokens plus `sort=size`, `role`, `type`, `minTokens`, `limit`), `edit` (replace or remove) and `summarize` (replace a range with a head+tail digest); applied batches are logged, and `/freehand edits` / `/freehand undo` inspect and revert them
+- `freehand.hideTools` chooses which tools the mode withdraws (default `read`, `edit`, `write`), and a project `.pi/settings.json` whose `freehand` key overrides the global toggle
 - keeps the session's skills and MCP servers available in the minimal prompt
 - relies on automatic compaction being disabled in `.pi/settings.json`
-- toggles at runtime with `/freehand`, `/freehand on`, `/freehand off`, or `/freehand status`
+- toggles at runtime with `/freehand`, `/freehand on`, `/freehand off`, `/freehand status`, `/freehand edits`, or `/freehand undo`
 
 The base prompt lives in `extensions/freehand-like.md`. Edit it and run `/reload` to pick up changes.
 

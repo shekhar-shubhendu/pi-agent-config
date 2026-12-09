@@ -29,38 +29,83 @@ import {
 import { Type } from "typebox";
 import { formatToggleStatus } from "./lib/status-ui.ts";
 import {
-  parseToggle,
-  readToggle,
+  readSettings,
   registerSettingValidator,
   settingWarnings,
-  toggleValidator,
+  updateSetting,
   watchSettings,
-  writeToggle,
   type SettingsResult,
 } from "./lib/settings.ts";
+import {
+  CONTEXT_EDIT_LOG,
+  decorateEditsForLog,
+  digestEntries,
+  entryText,
+  formatContextMeter,
+  formatEditBatches,
+  listEntries,
+  parseFreeHandSettings,
+  planUndo,
+  readEditBatches,
+  serializeFreeHandSettings,
+  type FreeHandSettings,
+  type QueuedEdit,
+  type SessionEntryLike,
+} from "./lib/freehand.ts";
 
 // FreeHand's model-facing prompt lives beside this extension so it can be edited
 // without touching the harness code. `/reload` picks up changes.
 const PROMPT = readFileSync(new URL("./freehand-like.md", import.meta.url), "utf8").trim();
 
 const CONTEXT_TOOL = "context";
-const FILE_TOOLS = new Set(["read", "edit", "write"]);
 const MCP_PREFIX = "mcp__";
 const MCP_RESOURCE_TOOLS = ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
 const SETTINGS_KEY = "freehand";
 
 type McpConfig = Record<string, unknown>;
 
-/** Enabled unless the user turned it off; `freehand` stays a bare boolean. */
-function loadPersistedState(): boolean {
-  return readToggle(SETTINGS_KEY, true);
+function projectSettingsPath(cwd: string): string {
+  return join(cwd, ".pi", "settings.json");
 }
 
-function savePersistedState(enabled: boolean): SettingsResult {
-  return writeToggle(SETTINGS_KEY, enabled);
+/**
+ * A project's `.pi/settings.json` wins over the global file when it sets
+ * `freehand`, so the mode can be on everywhere but off in a repo that needs
+ * `edit` (or the reverse).
+ */
+function loadFreeHandSettings(cwd?: string): FreeHandSettings {
+  if (cwd) {
+    const project = readSettings(projectSettingsPath(cwd));
+    if (project[SETTINGS_KEY] !== undefined) return parseFreeHandSettings(project[SETTINGS_KEY]);
+  }
+  return parseFreeHandSettings(readSettings()[SETTINGS_KEY]);
 }
 
-registerSettingValidator(SETTINGS_KEY, toggleValidator);
+/** Write back to whichever file currently owns `freehand`; global otherwise. */
+function saveFreeHandSettings(settings: FreeHandSettings, cwd?: string): SettingsResult {
+  const value = serializeFreeHandSettings(settings);
+  if (cwd && readSettings(projectSettingsPath(cwd))[SETTINGS_KEY] !== undefined) {
+    return updateSetting(SETTINGS_KEY, value, { path: projectSettingsPath(cwd) });
+  }
+  return updateSetting(SETTINGS_KEY, value);
+}
+
+registerSettingValidator(SETTINGS_KEY, (value) => {
+  if (typeof value === "boolean") return undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return 'must be true/false or an object such as { "enabled": true, "hideTools": ["read"] }';
+  }
+  const data = value as Record<string, unknown>;
+  if (data.enabled !== undefined && typeof data.enabled !== "boolean") {
+    return '"enabled" must be true or false';
+  }
+  if (data.hideTools !== undefined) {
+    if (!Array.isArray(data.hideTools) || data.hideTools.some((name) => typeof name !== "string" || !name.trim())) {
+      return '"hideTools" must be an array of tool names';
+    }
+  }
+  return undefined;
+});
 
 /**
  * Read one mcp.json. Configuration errors are left to pi's built-in MCP loader;
@@ -222,42 +267,18 @@ function buildPrompt(
 }
 
 // Context edits queued by the `context` tool, applied at the end of the turn.
-type ContextEdit = { targetId: string; replacement: string | null };
-
-function preview(entry: unknown): string {
-  const e = entry as Record<string, unknown>;
-  // Pi wraps model messages in a session entry ({ type: "message", message });
-  // custom entries keep their payload at the top level.
-  const msg = (e?.message ?? e) as Record<string, unknown>;
-  const role = String(msg?.role ?? e?.customType ?? e?.type ?? "?");
-  let content = msg?.content ?? e?.content;
-  if (content === undefined && typeof e?.summary === "string") content = e.summary;
-  if (content === undefined && e?.data !== undefined) content = JSON.stringify(e.data);
-  let text: string;
-  if (typeof content === "string") {
-    text = content;
-  } else if (Array.isArray(content)) {
-    text = content
-      .map((p) => {
-        const part = p as Record<string, unknown>;
-        if (typeof part?.text === "string") return part.text;
-        if (part?.type === "image") return "[image]";
-        return JSON.stringify(p);
-      })
-      .join(" ");
-  } else if (content !== undefined && content !== null) {
-    text = JSON.stringify(content);
-  } else {
-    text = JSON.stringify(msg ?? {});
-  }
-  return `${role}\t${text.replace(/\s+/g, " ").slice(0, 140)}`;
-}
+type ContextEdit = QueuedEdit;
 
 export default function (pi: ExtensionAPI) {
   const edits: ContextEdit[] = [];
   let lastMeter: string | null = null;
   let startedAt = Date.now();
-  let enabled = loadPersistedState();
+  /** Running cost of the current run, so the meter does not reset every turn. */
+  let runCost = 0;
+  let settings = loadFreeHandSettings();
+  let enabled = settings.enabled;
+  /** Tools withdrawn while the mode is on; overridable with `freehand.hideTools`. */
+  let hideTools = new Set(settings.hideTools);
 
   // Tools cannot be unregistered, so the documented way to withdraw one is to
   // re-register it with `hidden` exposure; `direct` brings it back.
@@ -266,12 +287,14 @@ export default function (pi: ExtensionAPI) {
       name: CONTEXT_TOOL,
       label: "Manage context",
       description:
-        "Inspect or prune this conversation's history. Use action=list to see entry ids and short previews. " +
-        "Use action=edit with a list of {id, replacement?}: a null (or omitted) replacement removes that entry " +
-        "from future context, a string replaces its text. Edits apply from the next turn onward.",
+        "Inspect, prune or compress this conversation's history. " +
+        "action=list returns entry ids with role, estimated tokens and a preview; narrow it with sort=size, role, type, minTokens and limit. " +
+        "action=edit takes entries [{id, replacement?}]: a null (or omitted) replacement removes that entry from future context, a string replaces its text. " +
+        "action=summarize takes ids and replaces them with a compact head+tail digest in the first entry and removes the rest. " +
+        "All edits apply from the next turn onward and are logged, so they can be undone.",
       exposure,
       parameters: Type.Object({
-        action: Type.Union([Type.Literal("list"), Type.Literal("edit")]),
+        action: Type.Union([Type.Literal("list"), Type.Literal("edit"), Type.Literal("summarize")]),
         entries: Type.Optional(
           Type.Array(
             Type.Object({
@@ -280,19 +303,71 @@ export default function (pi: ExtensionAPI) {
             }),
           ),
         ),
+        ids: Type.Optional(Type.Array(Type.String())),
+        sort: Type.Optional(Type.Union([Type.Literal("chronological"), Type.Literal("size")])),
+        role: Type.Optional(Type.String()),
+        type: Type.Optional(Type.String()),
+        minTokens: Type.Optional(Type.Number()),
+        limit: Type.Optional(Type.Number()),
       }),
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        const sessionEntries = ctx.sessionManager.getEntries() as SessionEntryLike[];
+
         if (params.action === "list") {
-          const lines = ctx.sessionManager.getEntries().map((e) => {
-            const id = (e as { id?: string }).id ?? "?";
-            return `${id}\t${preview(e)}`;
-          });
           return {
-            content: [{ type: "text", text: lines.join("\n") || "(no entries)" }],
+            content: [
+              {
+                type: "text",
+                text: listEntries(sessionEntries, {
+                  sort: params.sort,
+                  role: params.role,
+                  type: params.type,
+                  minTokens: params.minTokens,
+                  limit: params.limit,
+                }),
+              },
+            ],
             details: {},
           };
         }
+
+        if (params.action === "summarize") {
+          const ids = params.ids ?? [];
+          if (ids.length === 0) {
+            return {
+              content: [{ type: "text", text: "action=summarize needs ids; call action=list first." }],
+              details: {},
+            };
+          }
+          const wanted = new Set(ids);
+          const targets = sessionEntries.filter((entry) => entry.id && wanted.has(entry.id));
+          if (targets.length === 0) {
+            return {
+              content: [{ type: "text", text: `No entries matched: ${ids.join(", ")}` }],
+              details: {},
+            };
+          }
+          const digest = digestEntries(targets);
+          edits.push({ targetId: targets[0].id!, replacement: digest });
+          for (const entry of targets.slice(1)) edits.push({ targetId: entry.id!, replacement: null });
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Queued a ${digest.length}-char digest of ${targets.length} entr${targets.length === 1 ? "y" : "ies"}; it applies from the next turn.`,
+              },
+            ],
+            details: {},
+          };
+        }
+
         const count = params.entries?.length ?? 0;
+        if (count === 0) {
+          return {
+            content: [{ type: "text", text: "action=edit needs entries; call action=list first to pick ids." }],
+            details: {},
+          };
+        }
         for (const e of params.entries ?? []) {
           edits.push({ targetId: e.id, replacement: e.replacement ?? null });
         }
@@ -312,8 +387,10 @@ export default function (pi: ExtensionAPI) {
   let suspendedTools: string[] = [];
   function applyFreeHandTools() {
     const active = pi.getActiveTools();
-    suspendedTools = active.filter((name) => FILE_TOOLS.has(name));
-    const kept = active.filter((name) => !FILE_TOOLS.has(name));
+    // Union, not replace: a second session_start must not forget the tools the
+    // first one withdrew, or turning the mode off would not restore them.
+    suspendedTools = [...new Set([...suspendedTools, ...active.filter((name) => hideTools.has(name))])];
+    const kept = active.filter((name) => !hideTools.has(name));
     if (!kept.includes(CONTEXT_TOOL)) kept.push(CONTEXT_TOOL);
     pi.setActiveTools(kept);
   }
@@ -341,7 +418,8 @@ export default function (pi: ExtensionAPI) {
    * this session, but the failure is reported instead of looking like a save.
    */
   function setEnabled(next: boolean, ctx?: ExtensionContext) {
-    const saved = savePersistedState(next);
+    settings = { ...settings, enabled: next };
+    const saved = saveFreeHandSettings(settings, ctx?.cwd);
     applyEnabled(next);
     if (!saved.ok && ctx?.hasUI) {
       ctx.ui.notify(
@@ -364,6 +442,10 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("session_start", (_event, ctx) => {
+    // `.pi/settings.json` in the project can override the global toggle.
+    settings = loadFreeHandSettings(ctx.cwd);
+    hideTools = new Set(settings.hideTools);
+    applyEnabled(settings.enabled);
     if (enabled) applyFreeHandTools();
     updateStatus(ctx);
     for (const warning of settingWarnings([SETTINGS_KEY])) {
@@ -371,9 +453,15 @@ export default function (pi: ExtensionAPI) {
     }
     // Another Pi window may toggle FreeHand while this one is open.
     stopWatching();
-    unwatchSettings = watchSettings(({ keys, settings }) => {
-      if (!keys.includes(SETTINGS_KEY)) return;
-      applyEnabled(parseToggle(settings[SETTINGS_KEY], true));
+    unwatchSettings = watchSettings((change) => {
+      if (!change.keys.includes(SETTINGS_KEY)) return;
+      // Re-read through the project-aware loader so `hideTools` follows too.
+      const next = loadFreeHandSettings(ctx.cwd);
+      const hideToolsChanged = next.hideTools.join(",") !== settings.hideTools.join(",");
+      settings = next;
+      hideTools = new Set(settings.hideTools);
+      applyEnabled(settings.enabled);
+      if (enabled && hideToolsChanged) applyFreeHandTools();
       updateStatus(ctx);
     });
   });
@@ -385,7 +473,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("freehand", {
     description: "Enable or disable FreeHand mode",
     getArgumentCompletions: (prefix) => {
-      const matches = ["on", "off", "status"].filter((o) => o.startsWith(prefix));
+      const matches = ["on", "off", "status", "edits", "undo"].filter((o) => o.startsWith(prefix));
       return matches.length > 0 ? matches.map((value) => ({ value, label: value })) : null;
     },
     handler: async (args, ctx) => {
@@ -396,8 +484,33 @@ export default function (pi: ExtensionAPI) {
         setEnabled(true, ctx);
       } else if (arg === "off" || arg === "disable") {
         setEnabled(false, ctx);
+      } else if (arg === "edits") {
+        const batches = readEditBatches(ctx.sessionManager.getEntries() as SessionEntryLike[]);
+        ctx.ui.notify(formatEditBatches(batches), "info");
+        return;
+      } else if (arg === "undo") {
+        const sessionEntries = ctx.sessionManager.getEntries() as SessionEntryLike[];
+        const plan = planUndo(readEditBatches(sessionEntries), sessionEntries);
+        if (plan.kind === "none") {
+          ctx.ui.notify("Nothing to undo: no context edit is pending.", "info");
+          return;
+        }
+        if (plan.kind === "empty") {
+          ctx.ui.notify(
+            `Batch #${plan.batch + 1} cannot be restored: its entries and their original text are gone from the session.`,
+            "warning",
+          );
+          return;
+        }
+        edits.push(...plan.edits);
+        const skipped = plan.skipped > 0 ? ` (${plan.skipped} could not be restored)` : "";
+        ctx.ui.notify(
+          `Queued a restore of ${plan.edits.length} entr${plan.edits.length === 1 ? "y" : "ies"} from batch #${plan.batch + 1}${skipped}; it applies at the end of the next turn.`,
+          "info",
+        );
+        return;
       } else if (arg !== "status") {
-        ctx.ui.notify(`Unknown argument "${arg}". Use /freehand [on|off|status].`, "warning");
+        ctx.ui.notify(`Unknown argument "${arg}". Use /freehand [on|off|status|edits|undo].`, "warning");
         return;
       }
       updateStatus(ctx);
@@ -418,7 +531,8 @@ export default function (pi: ExtensionAPI) {
     if (!enabled) return undefined;
 
     const entries = [...event.entries];
-    for (const e of edits.splice(0)) {
+    const applied = edits.splice(0);
+    for (const e of applied) {
       entries.push({
         type: "context_edit",
         targetId: e.targetId,
@@ -426,17 +540,41 @@ export default function (pi: ExtensionAPI) {
         replacement: e.replacement === null ? null : { content: e.replacement },
       });
     }
+    // Hidden audit trail so `/freehand edits` and `/freehand undo` can see it.
+    // Undo restores are excluded here: they are marked with `undoOf` below, and
+    // logging them would make the next undo a no-op.
+    const logged = decorateEditsForLog(applied, event.entries as SessionEntryLike[]);
+    if (logged.length > 0) {
+      try {
+        pi.appendEntry(CONTEXT_EDIT_LOG, { edits: logged });
+      } catch {
+        // The prune already applies; a missing log entry must not break the turn.
+      }
+    }
+    for (const edit of applied) {
+      if (edit.undoOf === undefined) continue;
+      try {
+        pi.appendEntry(CONTEXT_EDIT_LOG, { undoOf: edit.undoOf });
+      } catch {
+        // Same rule: the restore applies even if the marker cannot be written.
+      }
+    }
 
     const usage = (event.message as {
       usage?: { input?: number; output?: number; cost?: { total?: number } };
     })?.usage;
-    const contextTokens = ctx.getContextUsage()?.tokens;
-    const elapsedMin = (Date.now() - startedAt) / 60000;
-    lastMeter =
-      `[harness] turn ${event.turnIndex + 1} | context ${contextTokens ?? "?"} tokens` +
-      (usage?.input != null ? ` | in ${usage.input} out ${usage.output ?? "?"}` : "") +
-      (usage?.cost?.total != null ? ` | $${usage.cost.total.toFixed(2)}` : "") +
-      ` | ${elapsedMin.toFixed(1)} min elapsed`;
+    if (usage?.cost?.total != null) runCost += usage.cost.total;
+    const contextUsage = ctx.getContextUsage();
+    lastMeter = formatContextMeter({
+      turnIndex: event.turnIndex + 1,
+      tokens: contextUsage?.tokens ?? null,
+      contextWindow: contextUsage?.contextWindow,
+      inputTokens: usage?.input,
+      outputTokens: usage?.output,
+      turnCost: usage?.cost?.total,
+      runCost,
+      elapsedMs: Date.now() - startedAt,
+    });
 
     // Only return a proposal when context edits were added; the meter is
     // delivered through the `context` event below, not as a session entry.
@@ -461,5 +599,6 @@ export default function (pi: ExtensionAPI) {
   // Reset the clock when a run starts so elapsed time is per-run.
   pi.on("agent_start", () => {
     startedAt = Date.now();
+    runCost = 0;
   });
 }

@@ -1,0 +1,342 @@
+/**
+ * Pure helpers for the FreeHand-like mode: entry sizing, the per-turn meter,
+ * and the persisted `freehand` setting. Everything here is side-effect free so
+ * it can be tested without a running Pi session.
+ */
+
+export interface SessionEntryLike {
+  id?: string;
+  type?: string;
+  customType?: string;
+  message?: { role?: string; content?: unknown };
+  content?: unknown;
+  summary?: string;
+  data?: unknown;
+}
+
+/** Tools hidden while the mode is on, unless `freehand.hideTools` overrides them. */
+export const DEFAULT_HIDE_TOOLS = ["read", "edit", "write"];
+
+export interface FreeHandSettings {
+  enabled: boolean;
+  /** Tool names withdrawn while the mode is on. */
+  hideTools: string[];
+}
+
+/**
+ * `freehand` is stored as a bare boolean by default, but also accepts an object
+ * so `hideTools` can travel with it.
+ */
+export function parseFreeHandSettings(value: unknown): FreeHandSettings {
+  if (typeof value === "boolean") return { enabled: value, hideTools: [...DEFAULT_HIDE_TOOLS] };
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const data = value as Record<string, unknown>;
+    const hideTools = Array.isArray(data.hideTools)
+      ? data.hideTools
+          .filter((name): name is string => typeof name === "string" && name.trim() !== "")
+          .map((name) => name.trim())
+      : [...DEFAULT_HIDE_TOOLS];
+    return { enabled: typeof data.enabled === "boolean" ? data.enabled : true, hideTools };
+  }
+  return { enabled: true, hideTools: [...DEFAULT_HIDE_TOOLS] };
+}
+
+/** JSON value to persist for these settings, keeping the bare-boolean shape when possible. */
+export function serializeFreeHandSettings(settings: FreeHandSettings): unknown {
+  const hideTools = settings.hideTools.length === 0 ? DEFAULT_HIDE_TOOLS : settings.hideTools;
+  if (hideTools.join(",") === DEFAULT_HIDE_TOOLS.join(",")) return settings.enabled;
+  return { enabled: settings.enabled, hideTools };
+}
+
+/** Flatten an entry's content to plain text, the unit every estimate is based on. */
+export function entryText(entry: SessionEntryLike): string {
+  const msg = (entry?.message ?? entry) as Record<string, unknown>;
+  let content = msg?.content ?? entry?.content;
+  if (content === undefined && typeof entry?.summary === "string") content = entry.summary;
+  if (content === undefined && entry?.data !== undefined) content = JSON.stringify(entry.data);
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        const p = part as Record<string, unknown>;
+        if (typeof p?.text === "string") return p.text;
+        if (p?.type === "image") return "[image]";
+        return JSON.stringify(p);
+      })
+      .join(" ");
+  }
+  if (content !== undefined && content !== null) return JSON.stringify(content);
+  return JSON.stringify(msg ?? {});
+}
+
+export function entryRole(entry: SessionEntryLike): string {
+  const msg = (entry?.message ?? entry) as Record<string, unknown>;
+  return String(msg?.role ?? entry?.customType ?? entry?.type ?? "?");
+}
+
+/** Rough token estimate: ~4 characters per token, the usual rule of thumb. */
+export function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
+export function describeEntry(entry: SessionEntryLike): {
+  id: string;
+  role: string;
+  tokens: number;
+  preview: string;
+} {
+  const text = entryText(entry);
+  return {
+    id: entry.id ?? "?",
+    role: entryRole(entry),
+    tokens: estimateTokens(text),
+    preview: text.replace(/\s+/g, " ").slice(0, 140),
+  };
+}
+
+export type ListSort = "chronological" | "size";
+
+export interface ListOptions {
+  sort?: ListSort;
+  /** Match `role` case-insensitively. */
+  role?: string;
+  /** Match entry type, custom type or role (case and separators ignored). */
+  type?: string;
+  minTokens?: number;
+  limit?: number;
+}
+
+function normalize(value: string): string {
+  return value.toLowerCase().replace(/[-_\s]/g, "");
+}
+
+export function entryMatchesType(entry: SessionEntryLike, type: string): boolean {
+  const wanted = normalize(type);
+  return [entry.type, entry.customType, entry.message?.role]
+    .filter((value): value is string => typeof value === "string")
+    .some((value) => normalize(value) === wanted);
+}
+
+/**
+ * Render the entry list the model sees: id, role, estimated size and a short
+ * preview, so it can pick what to prune instead of guessing from ids alone.
+ */
+export function listEntries(entries: readonly SessionEntryLike[], options: ListOptions = {}): string {
+  let rows = entries.map((entry) => ({ entry, ...describeEntry(entry) }));
+  if (options.role) {
+    const role = options.role.toLowerCase();
+    rows = rows.filter((row) => row.role.toLowerCase() === role);
+  }
+  if (options.type) rows = rows.filter((row) => entryMatchesType(row.entry, options.type!));
+  if (options.minTokens !== undefined) rows = rows.filter((row) => row.tokens >= options.minTokens!);
+  if (options.sort === "size") rows = [...rows].sort((a, b) => b.tokens - a.tokens);
+  if (options.limit !== undefined && options.limit >= 0 && rows.length > options.limit) {
+    rows = rows.slice(0, options.limit);
+  }
+  const total = rows.reduce((sum, row) => sum + row.tokens, 0);
+  const header = `# ${rows.length} of ${entries.length} entries · ~${total} tokens (estimated)`;
+  return [header, ...rows.map((row) => `${row.id}\t${row.role}\t${row.tokens}tok\t${row.preview}`)].join("\n");
+}
+
+/** Compact token counts: 950, 30.4k, 1.20M. */
+export function formatTokenCount(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens < 0) return "?";
+  if (tokens < 1000) return String(Math.round(tokens));
+  if (tokens < 1_000_000) {
+    const value = (tokens / 1000).toFixed(1);
+    return `${value.endsWith(".0") ? value.slice(0, -2) : value}k`;
+  }
+  return `${(tokens / 1_000_000).toFixed(2)}M`;
+}
+
+/** Sub-cent amounts read as free at two decimals; say so instead of printing $0.00. */
+export function formatCost(cost: number): string {
+  if (!Number.isFinite(cost) || cost <= 0) return "$0.00";
+  if (cost < 0.01) return "<$0.01";
+  return `$${cost.toFixed(2)}`;
+}
+
+export interface MeterInput {
+  turnIndex: number;
+  /** `null`/undefined when Pi cannot estimate the context yet. */
+  tokens: number | null;
+  contextWindow?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  /** Cost of this turn, when the provider reported one. */
+  turnCost?: number;
+  /** Running cost of the whole run, so the meter does not reset every turn. */
+  runCost?: number;
+  elapsedMs: number;
+  /** Percentage of the window above which the meter asks the model to prune. */
+  pruneThresholdPercent?: number;
+}
+
+export const DEFAULT_PRUNE_THRESHOLD_PERCENT = 70;
+
+/**
+ * The per-turn line the model reads. Turns `/ 200k (15%)` is actionable, plain
+ * `30393 tokens` is not: the model cannot tell whether that is 15% or 95% full.
+ */
+export function formatContextMeter(input: MeterInput): string {
+  const parts = [`[harness] turn ${input.turnIndex}`];
+  const percent =
+    input.tokens != null && input.contextWindow && input.contextWindow > 0
+      ? Math.round((input.tokens / input.contextWindow) * 100)
+      : null;
+
+  if (input.tokens == null) {
+    parts.push("context ? tokens");
+  } else if (percent !== null) {
+    parts.push(`context ${formatTokenCount(input.tokens)} / ${formatTokenCount(input.contextWindow!)} (${percent}%)`);
+  } else {
+    parts.push(`context ${formatTokenCount(input.tokens)} tokens`);
+  }
+
+  if (input.inputTokens != null) {
+    parts.push(`in ${formatTokenCount(input.inputTokens)} out ${formatTokenCount(input.outputTokens ?? 0)}`);
+  }
+
+  const turnCost = input.turnCost != null && input.turnCost > 0 ? input.turnCost : undefined;
+  const runCost = input.runCost != null && input.runCost > 0 ? input.runCost : undefined;
+  if (runCost !== undefined) {
+    parts.push(`${turnCost !== undefined ? `${formatCost(turnCost)} turn · ` : ""}${formatCost(runCost)} run`);
+  } else if (turnCost !== undefined) {
+    parts.push(`${formatCost(turnCost)} turn`);
+  }
+
+  parts.push(`${(input.elapsedMs / 60_000).toFixed(1)} min elapsed`);
+
+  const threshold = input.pruneThresholdPercent ?? DEFAULT_PRUNE_THRESHOLD_PERCENT;
+  const meter = parts.join(" | ");
+  if (percent !== null && percent >= threshold) {
+    return `${meter}\n[harness] context is ${percent}% full; prune with the context tool (action=list, then action=edit or action=summarize)`;
+  }
+  return meter;
+}
+
+/**
+ * Keep the head and tail of a long text and elide the middle. This is the
+ * no-model fallback for `action=summarize`: the beginning usually holds the
+ * request and the end holds the conclusion, which is where the value is.
+ */
+export function headTailDigest(text: string, headChars = 1200, tailChars = 800): string {
+  const budget = headChars + tailChars + 40;
+  if (text.length <= budget) return text;
+  const omitted = text.length - headChars - tailChars;
+  return `${text.slice(0, headChars)}\n… [elided ${omitted} chars] …\n${text.slice(-tailChars)}`;
+}
+
+/** Build the replacement text for `action=summarize` over a range of entries. */
+export function digestEntries(
+  entries: readonly SessionEntryLike[],
+  options: { headChars?: number; tailChars?: number } = {},
+): string {
+  const joined = entries
+    .map((entry) => `[${entryRole(entry)} ${entry.id ?? "?"}] ${entryText(entry)}`)
+    .join("\n\n");
+  return headTailDigest(joined, options.headChars, options.tailChars);
+}
+
+export interface QueuedEdit {
+  targetId: string;
+  replacement: string | null;
+  /** Set on restore edits, so an undo is never logged as a new prunable batch. */
+  undoOf?: number;
+}
+
+/** One applied prune batch, as stored in the session's `context_edit_log`. */
+export interface ContextEditBatch {
+  index: number;
+  edits: Array<{ targetId: string; replacement: string | null; original?: string }>;
+  undone: boolean;
+}
+
+export const CONTEXT_EDIT_LOG = "context_edit_log";
+
+/** Read the applied batches back out of the session log. */
+export function readEditBatches(entries: readonly SessionEntryLike[]): ContextEditBatch[] {
+  const batches: ContextEditBatch[] = [];
+  const undone = new Set<number>();
+  for (const entry of entries) {
+    if (entry.type !== "custom" || entry.customType !== CONTEXT_EDIT_LOG) continue;
+    const data = (entry.data ?? {}) as { edits?: unknown; undoOf?: unknown };
+    if (typeof data.undoOf === "number") {
+      undone.add(data.undoOf);
+      continue;
+    }
+    if (!Array.isArray(data.edits)) continue;
+    const edits = data.edits
+      .filter((item): item is { targetId: string; replacement?: unknown; original?: unknown } => Boolean(item) && typeof (item as { targetId?: unknown }).targetId === "string")
+      .map((item) => ({
+        targetId: item.targetId,
+        replacement: typeof item.replacement === "string" ? item.replacement : null,
+        ...(typeof item.original === "string" ? { original: item.original } : {}),
+      }));
+    batches.push({ index: batches.length, edits, undone: false });
+  }
+  for (const batch of batches) batch.undone = undone.has(batch.index);
+  return batches;
+}
+
+/**
+ * What to persist for an applied batch: the original text of each target is
+ * captured now, because by the time the user asks to undo the entry may have
+ * been compacted away and its text is gone from the session.
+ * Restore edits are excluded: logging them would create a batch that the next
+ * undo would "restore" again, making undo a no-op after the first call.
+ */
+export function decorateEditsForLog(
+  edits: readonly QueuedEdit[],
+  sessionEntries: readonly SessionEntryLike[],
+): ContextEditBatch["edits"] {
+  return edits
+    .filter((edit) => edit.undoOf === undefined)
+    .map((edit) => {
+      const source = sessionEntries.find((entry) => entry.id === edit.targetId);
+      const original = source ? entryText(source) : "";
+      return {
+        targetId: edit.targetId,
+        replacement: edit.replacement,
+        ...(original ? { original } : {}),
+      };
+    });
+}
+
+export type UndoPlan =
+  | { kind: "none" }
+  | { kind: "empty"; batch: number }
+  | { kind: "restore"; batch: number; edits: QueuedEdit[]; skipped: number };
+
+/**
+ * Plan the undo of the newest batch that is not already undone. Entries whose
+ * original text survived are restored; a batch that restores nothing is
+ * reported instead of being marked undone and silently doing nothing.
+ */
+export function planUndo(
+  batches: readonly ContextEditBatch[],
+  sessionEntries: readonly SessionEntryLike[],
+): UndoPlan {
+  const batch = [...batches].reverse().find((candidate) => !candidate.undone && candidate.edits.length > 0);
+  if (!batch) return { kind: "none" };
+  const edits: QueuedEdit[] = [];
+  for (const edit of batch.edits) {
+    const source = sessionEntries.find((entry) => entry.id === edit.targetId);
+    const text = edit.original ?? (source ? entryText(source) : "");
+    if (!text) continue;
+    edits.push({ targetId: edit.targetId, replacement: text, undoOf: batch.index });
+  }
+  if (edits.length === 0) return { kind: "empty", batch: batch.index };
+  return { kind: "restore", batch: batch.index, edits, skipped: batch.edits.length - edits.length };
+}
+
+/** Human-readable summary of the prunes applied so far. */
+export function formatEditBatches(batches: readonly ContextEditBatch[], limit = 5): string {
+  if (batches.length === 0) return "No context edits yet.";
+  const lines = batches.slice(-limit).map((batch) => {
+    const removed = batch.edits.filter((edit) => edit.replacement === null).length;
+    const replaced = batch.edits.length - removed;
+    return `#${batch.index + 1} ${batch.undone ? "(undone) " : ""}${batch.edits.length} entries: ${removed} removed, ${replaced} replaced`;
+  });
+  return [`Context edit batches (newest last, ${batches.length} total):`, ...lines].join("\n");
+}
