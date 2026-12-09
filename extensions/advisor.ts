@@ -249,12 +249,15 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
+    const toolUses = toolUsesFromTurn(event);
     const digest = buildTurnDigest({
       userRequest,
       assistantText,
-      toolUses: toolUsesFromTurn(event),
+      toolUses,
+      priorToolUses: state.priorToolUses(),
       cwd: ctx.cwd,
     });
+    state.recordToolUses(toolUses);
     const { systemPrompt, prompt } = buildAdvisorPrompt({ digest, previousNotes });
 
     const controller = new AbortController();

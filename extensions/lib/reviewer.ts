@@ -591,6 +591,15 @@ export function getLatestToolCallSummary(messages: readonly ReviewMessage[]): st
   return undefined;
 }
 
+export function formatReviewWidgetTail(text: string, maxLines: number, maxWidth: number): string[] {
+  const lines = text.split("\n").map((line) => line.replace(/\s+$/, ""));
+  while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  if (maxLines <= 0) return [];
+  return lines
+    .slice(-maxLines)
+    .map((line) => (line.length > maxWidth ? `${line.slice(0, Math.max(0, maxWidth - 1))}…` : line));
+}
+
 export function buildReviewFailureText(result: ReviewRunResult): string {
   const parts: string[] = [];
   const seen = new Set<string>();

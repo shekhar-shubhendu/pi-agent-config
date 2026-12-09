@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  ADVISOR_PRIOR_TOOL_LIMIT,
   AdvisorSessionState,
   DEFAULT_ADVISOR_CONFIG,
   buildAdvisorCompletions,
@@ -320,4 +321,30 @@ test('buildAdvisorCompletions offers severities after "min"', () => {
   assert.deepEqual(buildAdvisorCompletions('min ')?.map((i) => i.value), ['min aside', 'min concern', 'min blocker']);
   assert.deepEqual(buildAdvisorCompletions('min b')?.map((i) => i.value), ['min blocker']);
   assert.equal(buildAdvisorCompletions('on x'), null);
+});
+
+test('buildTurnDigest lists earlier tool calls of the run, and a text-only turn still shows them', () => {
+  const digest = buildTurnDigest({
+    userRequest: 'fix it',
+    cwd: '/repo',
+    toolUses: [],
+    priorToolUses: [{ name: 'bash', summary: 'npm test', isError: false, result: '89 pass' }],
+    assistantText: 'done',
+  });
+  assert.match(digest, /Tools this turn: \(none\)/);
+  assert.match(digest, /Earlier tool calls this run \(last 1, oldest first\):\n- bash npm test \[ok\]/);
+});
+
+test('AdvisorSessionState keeps the newest run tool calls capped and resets on a new run', () => {
+  const state = new AdvisorSessionState(DEFAULT_ADVISOR_CONFIG);
+  state.startRun();
+  for (let i = 0; i < ADVISOR_PRIOR_TOOL_LIMIT + 5; i++) {
+    state.recordToolUses([{ name: 'read', summary: `f${i}`, isError: false, result: '' }]);
+  }
+  const kept = state.priorToolUses();
+  assert.equal(kept.length, ADVISOR_PRIOR_TOOL_LIMIT);
+  assert.equal(kept[0].summary, 'f5');
+  assert.equal(kept[kept.length - 1].summary, `f${ADVISOR_PRIOR_TOOL_LIMIT + 4}`);
+  state.startRun();
+  assert.equal(state.priorToolUses().length, 0);
 });

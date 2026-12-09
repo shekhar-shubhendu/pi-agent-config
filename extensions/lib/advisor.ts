@@ -240,8 +240,13 @@ export interface AdvisorTurnInput {
   userRequest?: string;
   assistantText: string;
   toolUses: AdvisorToolUse[];
+  /** Tool calls from earlier turns of the same run, oldest first. */
+  priorToolUses?: AdvisorToolUse[];
   cwd: string;
 }
+
+/** How many earlier tool calls of a run the advisor sees in each digest. */
+export const ADVISOR_PRIOR_TOOL_LIMIT = 15;
 
 function truncate(text: string, maxChars: number): string {
   const collapsed = text.replace(/\r\n/g, "\n").trim();
@@ -331,6 +336,15 @@ export function buildTurnDigest(turn: AdvisorTurnInput): string {
       const status = tool.isError ? "ERROR" : "ok";
       lines.push(`${index + 1}. ${tool.name} ${tool.summary} [${status}]`);
       lines.push(`   result: ${tool.result}`);
+    });
+  }
+  const prior = turn.priorToolUses ?? [];
+  if (prior.length > 0) {
+    lines.push("");
+    lines.push(`Earlier tool calls this run (last ${Math.min(prior.length, ADVISOR_PRIOR_TOOL_LIMIT)}, oldest first):`);
+    prior.slice(-ADVISOR_PRIOR_TOOL_LIMIT).forEach((tool) => {
+      const status = tool.isError ? "ERROR" : "ok";
+      lines.push(`- ${tool.name} ${tool.summary} [${status}]`);
     });
   }
   lines.push("");
@@ -455,16 +469,31 @@ export class AdvisorSessionState {
   private turnIndex = -1;
   private notesThisRun = 0;
   private lastNoteTurn = -1;
+  private runToolUses: AdvisorToolUse[] = [];
 
   /** New user prompt: a new run, counters reset. */
   startRun(): void {
     this.notesThisRun = 0;
     this.lastNoteTurn = -1;
+    this.runToolUses = [];
   }
 
   nextTurn(): number {
     this.turnIndex += 1;
     return this.turnIndex;
+  }
+
+  /** Tool calls already recorded for this run, oldest first. */
+  priorToolUses(): AdvisorToolUse[] {
+    return [...this.runToolUses];
+  }
+
+  /** Record a completed turn's tool calls so later digests can show them. */
+  recordToolUses(uses: AdvisorToolUse[]): void {
+    if (uses.length === 0) return;
+    this.runToolUses.push(...uses);
+    const overflow = this.runToolUses.length - ADVISOR_PRIOR_TOOL_LIMIT;
+    if (overflow > 0) this.runToolUses.splice(0, overflow);
   }
 
   shouldReview(input: { turnIndex: number; hadToolCalls: boolean; assistantTextLength: number }): boolean {

@@ -16,6 +16,7 @@ import {
   findCodeReviewSkill,
   formatReviewerStatus,
   formatReviewModelDisplay,
+  formatReviewWidgetTail,
   loadPersistedReviewerModel,
   parseReviewCommand,
   resolveReviewerModelSpec,
@@ -457,4 +458,13 @@ test("status-ui formats themed pills cleanly for FreeHand, Gitleaks, LiteLLM, an
   assert.match(revActive, /<fg:warning>◉<\/fg>/);
 
   assert.equal(stripAnsi("\x1b[38;5;2mhello\x1b[39m"), "hello");
+});
+
+test("formatReviewWidgetTail drops trailing blank lines, keeps the newest lines, and truncates wide lines", () => {
+  const text = "first\nsecond\nthird\n\n\n";
+  assert.deepEqual(formatReviewWidgetTail(text, 2, 120), ["second", "third"]);
+  assert.deepEqual(formatReviewWidgetTail("", 5, 120), []);
+  const wide = "x".repeat(20);
+  assert.deepEqual(formatReviewWidgetTail(wide, 3, 10), ["x".repeat(9) + "…"]);
+  assert.deepEqual(formatReviewWidgetTail("a\nb", 0, 10), []);
 });

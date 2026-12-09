@@ -38,6 +38,7 @@ import {
   formatReviewerStatus,
   formatReviewModelDisplay,
   formatReviewUsage,
+  formatReviewWidgetTail,
   getLatestToolCallSummary,
   loadPersistedReviewerModel,
   parseReviewCommand,
@@ -55,6 +56,8 @@ import { formatReviewerStatusPill } from "./lib/status-ui.ts";
 
 const SETTINGS_FILE = "settings.json";
 const REVIEW_MESSAGE_TYPE = "reviewer-result";
+const REVIEW_WIDGET_EXPAND_LINES = 12;
+const REVIEW_WIDGET_LINE_MAX_WIDTH = 120;
 const TRUNCATION_NOTICE_RESERVE = 256;
 
 const FALLBACK_REVIEWER_PROMPT = (() => {
@@ -189,6 +192,7 @@ export default function (pi: ExtensionAPI) {
     skillName?: string;
     turns: number;
     activity?: string;
+    outputText?: string;
     controller: AbortController;
     cancelledByUser: boolean;
   }
@@ -198,6 +202,8 @@ export default function (pi: ExtensionAPI) {
   let configuredModel = loadPersistedReviewerModel(settingsPath());
   let latestModelRegistry: ModelRegistry | undefined;
   let latestUiCtx: ExtensionContext | undefined;
+  let reviewWidgetExpanded = false;
+  let reviewShortcutRegistered = false;
   let cachedSkills: SkillSummary[] | undefined;
   let isShuttingDown = false;
   let sessionGeneration = 0;
@@ -253,7 +259,11 @@ export default function (pi: ExtensionAPI) {
     }
     const t = targetCtx.ui.theme;
     const lines: string[] = [];
-    for (const entry of commandReviews) {
+    const perEntryBudget = Math.max(1, Math.floor(REVIEW_WIDGET_EXPAND_LINES / commandReviews.length));
+    const hint = reviewShortcutRegistered
+      ? ` · ctrl+shift+r ${reviewWidgetExpanded ? "collapse" : "expand"}`
+      : "";
+    for (const [index, entry] of commandReviews.entries()) {
       const modelDisplay = formatReviewModelDisplay(
         entry.requestedModel,
         entry.resolvedModel,
@@ -271,10 +281,17 @@ export default function (pi: ExtensionAPI) {
       if (entry.turns > 0) metaParts.push(t.fg("dim", `turn ${entry.turns}`));
       const meta = metaParts.join(t.fg("dim", " · "));
       lines.push(
-        `${t.fg("warning", "◉")} ${t.fg("toolTitle", t.bold("Reviewer"))} ${t.fg("dim", "(")}${meta}${t.fg("dim", ")")} ${t.fg("muted", "reviewing")} ${t.fg("accent", entry.targetSummary)} ${t.fg("dim", "· /review cancel")}`,
+        `${t.fg("warning", "◉")} ${t.fg("toolTitle", t.bold("Reviewer"))} ${t.fg("dim", "(")}${meta}${t.fg("dim", ")")} ${t.fg("muted", "reviewing")} ${t.fg("accent", entry.targetSummary)} ${t.fg("dim", `· /review cancel${index === 0 ? hint : ""}`)}`,
       );
       if (entry.activity) {
         lines.push(`  ${t.fg("dim", "↳")} ${t.fg("muted", entry.activity)}`);
+      }
+      if (reviewWidgetExpanded && entry.outputText) {
+        const tail = formatReviewWidgetTail(entry.outputText, perEntryBudget, REVIEW_WIDGET_LINE_MAX_WIDTH);
+        if (tail.length > 0) {
+          lines.push(t.fg("dim", "  ┄ latest reviewer message ┄"));
+          for (const line of tail) lines.push(`  ${t.fg("muted", line)}`);
+        }
       }
     }
     targetCtx.ui.setWidget("reviewer", lines, { placement: "belowEditor" });
@@ -376,6 +393,7 @@ export default function (pi: ExtensionAPI) {
           entry.resolvedModel = snapshot.model;
           entry.turns = snapshot.usage.turns;
           entry.activity = getLatestToolCallSummary(snapshot.messages);
+          entry.outputText = snapshot.output;
           if (entry.resolvedModel !== prevResolved) {
             updateStatus(params.ctx);
           }
@@ -396,8 +414,24 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  try {
+    if (pi.registerShortcut) {
+      pi.registerShortcut("ctrl+shift+r", {
+        description: "Expand or collapse the latest reviewer message",
+        handler: (ctx: ExtensionContext) => {
+          const hasCommandReview = [...activeReviewEntries.values()].some((entry) => entry.source === "command");
+          if (!hasCommandReview) return;
+          reviewWidgetExpanded = !reviewWidgetExpanded;
+          updateWidget(ctx);
+        },
+      });
+      reviewShortcutRegistered = true;
+    }
+  } catch {}
+
   pi.on("session_start", (event, ctx) => {
     isShuttingDown = false;
+    reviewWidgetExpanded = false;
     rememberUiCtx(ctx);
     if (event.reason && event.reason !== "startup") {
       sessionGeneration += 1;
