@@ -87,6 +87,42 @@ export function parseAdvisorConfig(raw: unknown): AdvisorConfig {
   };
 }
 
+export interface AdvisorUsageRecord {
+  kind: "advisor";
+  provider: string;
+  model: string;
+  usage: {
+    input: number;
+    output: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+    totalTokens?: number;
+    cost?: { total?: number };
+  };
+  note?: string;
+}
+
+/**
+ * Build the `pi.appendUsage` record for one advisor call. The advisor talks to
+ * its model out of band, so the session's own messages never carry this spend;
+ * without this record the meter, the footer cost and `/session` undercount it.
+ * Returns `undefined` when the response carries no usage at all.
+ */
+export function buildAdvisorUsageRecord(
+  response: { provider?: string; model?: string; usage?: AdvisorUsageRecord["usage"] },
+  fallback: { provider: string; id: string },
+  note?: string,
+): AdvisorUsageRecord | undefined {
+  if (!response.usage) return undefined;
+  return {
+    kind: "advisor",
+    provider: response.provider || fallback.provider,
+    model: response.model || fallback.id,
+    usage: response.usage,
+    ...(note ? { note } : {}),
+  };
+}
+
 export type AdvisorSaveResult = { ok: true } | { ok: false; error: string };
 
 /**

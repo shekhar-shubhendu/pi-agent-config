@@ -8,6 +8,7 @@ import {
   AdvisorSessionState,
   DEFAULT_ADVISOR_CONFIG,
   buildAdvisorCompletions,
+  buildAdvisorUsageRecord,
   buildAdvisorPrompt,
   buildTurnDigest,
   formatAdvisorNote,
@@ -347,4 +348,27 @@ test('AdvisorSessionState keeps the newest run tool calls capped and resets on a
   assert.equal(kept[kept.length - 1].summary, `f${ADVISOR_PRIOR_TOOL_LIMIT + 4}`);
   state.startRun();
   assert.equal(state.priorToolUses().length, 0);
+});
+
+test('buildAdvisorUsageRecord reports out-of-band advisor spend with the model that answered', () => {
+  const usage = { input: 900, output: 120, cacheRead: 0, cacheWrite: 0, totalTokens: 1020, cost: { total: 0.004 } };
+
+  // The response names the model that actually ran (e.g. a routed model wins over the request).
+  assert.deepEqual(
+    buildAdvisorUsageRecord(
+      { provider: "litellm", model: "routed-model", usage },
+      { provider: "anthropic", id: "claude-opus-4-6" },
+      "turn 3",
+    ),
+    { kind: "advisor", provider: "litellm", model: "routed-model", usage, note: "turn 3" },
+  );
+
+  // Falling back to the resolved model keeps the record usable on minimal responses.
+  assert.deepEqual(
+    buildAdvisorUsageRecord({ usage }, { provider: "anthropic", id: "claude-opus-4-6" }),
+    { kind: "advisor", provider: "anthropic", model: "claude-opus-4-6", usage },
+  );
+
+  // No usage means nothing to add: a failed call must not invent spend.
+  assert.equal(buildAdvisorUsageRecord({ provider: "litellm" }, { provider: "litellm", id: "x" }), undefined);
 });

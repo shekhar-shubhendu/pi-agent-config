@@ -253,6 +253,7 @@ It:
   and a failed or slow advisor is silent — the turn proceeds
 - caps itself at 3 notes per user request (configurable), after which notes ride along passively
   instead of forcing a response, so it cannot loop with its own effect
+- records its own model spend through `pi.appendUsage` (`kind: "advisor"`), so the footer cost, the per-model breakdown in `/session` and the context meter include it instead of undercounting the run
 - skips the turn that merely answers one of its notes and does not re-raise a note it already gave
 
 Usage:

@@ -31,6 +31,7 @@ import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 import { Box, Markdown } from "@earendil-works/pi-tui";
 import {
   AdvisorSessionState,
+  buildAdvisorUsageRecord,
   buildAdvisorCompletions,
   buildAdvisorPrompt,
   buildTurnDigest,
@@ -298,6 +299,18 @@ export default function (pi: ExtensionAPI) {
     } finally {
       clearTimeout(timer);
       inFlight = false;
+    }
+
+    // The advisor's spend is real even though it is not part of the transcript.
+    try {
+      const usageRecord = buildAdvisorUsageRecord(
+        response,
+        { provider: resolved.model.provider, id: resolved.model.id },
+        `turn ${event.turnIndex + 1}`,
+      );
+      if (usageRecord) pi.appendUsage(usageRecord);
+    } catch (error) {
+      debug(`turn ${event.turnIndex}: cannot record advisor usage: ${error instanceof Error ? error.message : String(error)}`);
     }
 
     if (response.stopReason === "error" || response.stopReason === "aborted") {
