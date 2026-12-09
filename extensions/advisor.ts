@@ -20,9 +20,7 @@
  * Settings live under `advisor` in ~/.pi/agent/settings.json.
  */
 import { appendFileSync } from "node:fs";
-import { join } from "node:path";
 import {
-  getAgentDir,
   getMarkdownTheme,
   type ExtensionAPI,
   type ExtensionContext,
@@ -53,8 +51,8 @@ import {
 import { selectModel } from "./lib/model-picker.ts";
 import { resolveReviewerModelSpec } from "./lib/model-list.ts";
 import { formatAdvisorStatusPill } from "./lib/status-ui.ts";
+import { defaultSettingsPath, settingWarnings, watchSettings } from "./lib/settings.ts";
 
-const SETTINGS_FILE = "settings.json";
 const STATUS_KEY = "advisor";
 const NOTE_CUSTOM_TYPE = "advisor-note";
 const MAX_PREVIOUS_NOTES = 5;
@@ -78,16 +76,12 @@ function debug(message: string): void {
   }
 }
 
-function settingsPath(): string {
-  return join(getAgentDir(), SETTINGS_FILE);
-}
-
 function loadConfig(): AdvisorConfig {
-  return loadAdvisorConfigFromFile(settingsPath());
+  return loadAdvisorConfigFromFile(defaultSettingsPath());
 }
 
 function saveConfig(config: AdvisorConfig): { ok: true } | { ok: false; error: string } {
-  return saveAdvisorConfigToFile(settingsPath(), config);
+  return saveAdvisorConfigToFile(defaultSettingsPath(), config);
 }
 
 function extractText(content: unknown): string {
@@ -212,11 +206,23 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     config = loadConfig();
     refreshStatus(ctx);
+    for (const warning of settingWarnings(["advisor"])) {
+      if (ctx.hasUI) ctx.ui.notify(warning, "warning");
+    }
+    // Follow `/advisor` changes made from another Pi window.
+    unwatchSettings?.();
+    unwatchSettings = watchSettings(({ keys }) => {
+      if (!keys.includes("advisor")) return;
+      config = loadConfig();
+      refreshStatus(ctx);
+    });
   });
 
   pi.on("model_select", async (_event, ctx) => {
     refreshStatus(ctx);
   });
+
+  let unwatchSettings: (() => void) | undefined;
 
   pi.on("before_agent_start", async (event, ctx) => {
     if (event.messageType === "user") {
@@ -339,6 +345,8 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    unwatchSettings?.();
+    unwatchSettings = undefined;
     ctx.ui.setStatus(STATUS_KEY, undefined);
   });
 

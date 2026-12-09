@@ -53,8 +53,8 @@ import {
 } from "./lib/reviewer.ts";
 import { selectModel, type ModelPick } from "./lib/model-picker.ts";
 import { formatReviewerStatusPill } from "./lib/status-ui.ts";
+import { defaultSettingsPath, settingWarnings, watchSettings } from "./lib/settings.ts";
 
-const SETTINGS_FILE = "settings.json";
 const REVIEW_MESSAGE_TYPE = "reviewer-result";
 const REVIEW_WIDGET_EXPAND_LINES = 12;
 const REVIEW_WIDGET_LINE_MAX_WIDTH = 120;
@@ -117,11 +117,16 @@ const ReviewToolParams = Type.Object({
       description: "Optional working directory relative to the current workspace (defaults to session cwd).",
     }),
   ),
+  steer: Type.Optional(
+    Type.String({
+      description:
+        "Steering message for a review that is already running in the background. It is delivered to the reviewer before its next model call and does not start a new review.",
+    }),
+  ),
+  reviewId: Type.Optional(
+    Type.Number({ description: "Which running review to steer. Defaults to the most recent one." }),
+  ),
 });
-
-function settingsPath(): string {
-  return join(getAgentDir(), SETTINGS_FILE);
-}
 
 function toSkillSummary(skill: Skill): SkillSummary {
   return {
@@ -183,6 +188,8 @@ export default function (pi: ExtensionAPI) {
 
   interface ActiveReviewEntry {
     id: symbol;
+    /** Small integer shown to the model and the user, e.g. "review 2". */
+    label: number;
     source: "command" | "tool";
     target: string;
     targetSummary: string;
@@ -195,11 +202,14 @@ export default function (pi: ExtensionAPI) {
     outputText?: string;
     controller: AbortController;
     cancelledByUser: boolean;
+    /** Set once the reviewer subagent is running; delivers steering messages. */
+    steer?: (text: string) => boolean;
   }
 
   const initialCwd = process.cwd();
   const forwardedArgs = extractForwardedExtensionArgs(process.argv, initialCwd);
-  let configuredModel = loadPersistedReviewerModel(settingsPath());
+  let configuredModel = loadPersistedReviewerModel(defaultSettingsPath());
+  let unwatchSettings: (() => void) | undefined;
   let latestModelRegistry: ModelRegistry | undefined;
   let latestUiCtx: ExtensionContext | undefined;
   let reviewWidgetExpanded = false;
@@ -208,6 +218,7 @@ export default function (pi: ExtensionAPI) {
   let isShuttingDown = false;
   let sessionGeneration = 0;
   const activeReviewEntries = new Map<symbol, ActiveReviewEntry>();
+  let nextReviewLabel = 0;
 
   function rememberUiCtx(ctx: ExtensionContext) {
     if (ctx.hasUI) latestUiCtx = ctx;
@@ -331,6 +342,13 @@ export default function (pi: ExtensionAPI) {
     return findCodeReviewSkill(skills);
   }
 
+  /** Most recent running review, or the one with the given label. */
+  function findReviewToSteer(label?: number): ActiveReviewEntry | undefined {
+    const entries = [...activeReviewEntries.values()];
+    if (label === undefined) return entries[entries.length - 1];
+    return entries.find((entry) => entry.label === label);
+  }
+
   async function runReview(params: {
     source: "command" | "tool";
     target: string;
@@ -350,6 +368,7 @@ export default function (pi: ExtensionAPI) {
     const id = Symbol("review");
     const entry: ActiveReviewEntry = {
       id,
+      label: ++nextReviewLabel,
       source: params.source,
       target: params.target,
       targetSummary: params.target,
@@ -387,6 +406,9 @@ export default function (pi: ExtensionAPI) {
         agentDir: getAgentDir(),
         forwardedArgs,
         signal: controller.signal,
+        onSpawn: (handle) => {
+          entry.steer = handle.steer;
+        },
         onUpdate: (snapshot) => {
           const prevResolved = entry.resolvedModel;
           entry.targetSummary = snapshot.targetSummary;
@@ -437,10 +459,20 @@ export default function (pi: ExtensionAPI) {
       sessionGeneration += 1;
       abortAllActiveReviews(false);
     }
-    configuredModel = loadPersistedReviewerModel(settingsPath());
+    configuredModel = loadPersistedReviewerModel(defaultSettingsPath());
     latestModelRegistry = ctx.modelRegistry;
     updateStatus(ctx);
     updateWidget(ctx);
+    for (const warning of settingWarnings(["reviewer"])) {
+      if (ctx.hasUI) ctx.ui.notify(warning, "warning");
+    }
+    // Follow `/review model` changes made from another Pi window.
+    unwatchSettings?.();
+    unwatchSettings = watchSettings(({ keys }) => {
+      if (!keys.includes("reviewer")) return;
+      configuredModel = loadPersistedReviewerModel(defaultSettingsPath());
+      updateStatus(ctx);
+    });
   });
 
   pi.on("before_agent_start", (event, ctx) => {
@@ -460,6 +492,8 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_shutdown", () => {
     isShuttingDown = true;
+    unwatchSettings?.();
+    unwatchSettings = undefined;
     abortAllActiveReviews(false);
     activeReviewEntries.clear();
   });
@@ -590,7 +624,7 @@ export default function (pi: ExtensionAPI) {
       if (action.type === "model-clear") {
         configuredModel = undefined;
         try {
-          savePersistedReviewerModel(settingsPath(), undefined);
+          savePersistedReviewerModel(defaultSettingsPath(), undefined);
         } catch (error) {
           ctx.ui.notify(
             `Failed to update settings.json: ${error instanceof Error ? error.message : String(error)}`,
@@ -606,7 +640,7 @@ export default function (pi: ExtensionAPI) {
       const applyModelSelection = (spec: string | undefined, authConfigured: boolean) => {
         configuredModel = spec;
         try {
-          savePersistedReviewerModel(settingsPath(), spec);
+          savePersistedReviewerModel(defaultSettingsPath(), spec);
         } catch (error) {
           ctx.ui.notify(
             `Failed to save reviewer model: ${error instanceof Error ? error.message : String(error)}`,
@@ -754,6 +788,7 @@ export default function (pi: ExtensionAPI) {
     label: "Review",
     description: [
       "Launch an independent code reviewer subagent (using the user's configured reviewer model) to review changes, PRs, commits, or files.",
+      "It runs in the background: this call returns immediately and the findings arrive later as a follow-up message. Continue working, or use `steer` to redirect a running review.",
       "If a code-review skill is installed in the session, the reviewer automatically follows that skill.",
       "Use this to get an independent review of your work before finishing significant changes or whenever a review is requested.",
     ].join(" "),
@@ -766,31 +801,95 @@ export default function (pi: ExtensionAPI) {
 
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       latestModelRegistry = ctx.modelRegistry;
+
+      // Steering an in-flight review never starts a new one.
+      const steerText = params.steer?.trim();
+      if (steerText) {
+        const running = findReviewToSteer(params.reviewId);
+        if (!running || !running.steer) {
+          return {
+            content: [{ type: "text", text: "No review is currently running, so there is nothing to steer." }],
+            details: { isError: true } as ReviewDetails,
+          };
+        }
+        const delivered = running.steer(steerText);
+        return {
+          content: [
+            {
+              type: "text",
+              text: delivered
+                ? `Steering message delivered to review ${running.label} (${running.targetSummary}). It applies before the reviewer's next model call.`
+                : `Review ${running.label} already finished; the steering message was not delivered.`,
+            },
+          ],
+          details: { isError: !delivered } as ReviewDetails,
+        };
+      }
+
       const effectiveCwd = resolve(ctx.cwd, params.cwd ?? ".");
+      const requestedTarget = params.target;
 
-      const { result } = await runReview({
-        source: "tool",
-        target: params.target,
-        focus: params.focus,
-        cwd: effectiveCwd,
-        ctx,
-        skills: cachedSkills,
-        signal,
-        onUpdate: (snapshot) => {
-          const activity = getLatestToolCallSummary(snapshot.messages);
-          const progressText =
-            snapshot.output || (activity ? `(reviewing: ${activity})` : "(reviewer subagent running...)");
-          onUpdate?.({
-            content: [{ type: "text", text: progressText }],
-            details: { result: snapshot, isError: false } satisfies ReviewDetails,
-          });
-        },
-      });
+      // The review runs detached from this tool call. In interactive sessions the
+      // turn ends immediately so the user can keep chatting; the findings are
+      // posted as a message that starts the next turn. Print/RPC sessions exit as
+      // soon as the turn ends, so there the tool still waits for the result.
+      const reviewTask = (async () => {
+        const { result } = await runReview({
+          source: "tool",
+          target: requestedTarget,
+          focus: params.focus,
+          cwd: effectiveCwd,
+          ctx,
+          skills: cachedSkills,
+          signal,
+          onUpdate: (snapshot) => {
+            const activity = getLatestToolCallSummary(snapshot.messages);
+            const progressText =
+              snapshot.output || (activity ? `(reviewing: ${activity})` : "(reviewer subagent running...)");
+            onUpdate?.({
+              content: [{ type: "text", text: progressText }],
+              details: { result: snapshot, isError: false } satisfies ReviewDetails,
+            });
+          },
+        });
 
-      const isError = isFailedReview(result);
-      const rawText = isError ? buildReviewFailureText(result) : result.output || "(no output)";
-      const finalText = truncateModelOutput(rawText);
+        const isError = isFailedReview(result);
+        const rawText = isError ? buildReviewFailureText(result) : result.output || "(no output)";
+        const finalText = truncateModelOutput(rawText);
 
+        // Post the findings so they reach the main agent (and the transcript)
+        // without the tool call having had to stay open for minutes.
+        pi.sendMessage<ReviewDetails>(
+          {
+            customType: REVIEW_MESSAGE_TYPE,
+            content: `Code review (${result.targetSummary}${result.model ? ` · ${result.model}` : ""}${result.skillName ? ` · skill: ${result.skillName}` : ""}):\n\n${finalText}`,
+            display: true,
+            details: { result, isError },
+          },
+          { triggerTurn: true },
+        );
+
+        if (isError && ctx.hasUI) {
+          ctx.ui.notify(result.errorMessage ?? "Reviewer subagent failed.", "error");
+        }
+
+        return { result, isError, finalText };
+      })();
+
+      if (ctx.hasUI) {
+        void reviewTask.catch(() => {});
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Review started in the background. This call returned immediately so you can keep working; the findings will arrive as a follow-up message that starts your next turn. Use the `steer` parameter of this tool to redirect the reviewer while it runs.",
+            },
+          ],
+          details: {} as ReviewDetails,
+        };
+      }
+
+      const { result, isError, finalText } = await reviewTask;
       return {
         content: [{ type: "text", text: finalText }],
         details: { result, isError } satisfies ReviewDetails,

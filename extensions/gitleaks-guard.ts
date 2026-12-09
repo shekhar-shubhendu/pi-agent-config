@@ -24,49 +24,34 @@
  * (defaults to enabled).
  */
 import { spawn } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { formatToggleStatus } from "./lib/status-ui.ts";
+import {
+  parseToggle,
+  readToggle,
+  registerSettingValidator,
+  settingWarnings,
+  toggleValidator,
+  watchSettings,
+  writeToggle,
+  type SettingsResult,
+} from "./lib/settings.ts";
 
 const GITLEAKS = process.env.GITLEAKS_PATH?.trim() || "gitleaks";
 const SCAN_TIMEOUT_MS = 10_000;
 const MAX_OUTPUT_BYTES = 1_000_000;
-const SETTINGS_FILE = "settings.json";
+const SETTINGS_KEY = "gitleaks";
 
-function settingsPath(): string {
-  return join(getAgentDir(), SETTINGS_FILE);
-}
-
+/** Enabled unless the user turned it off; `gitleaks` stays a bare boolean. */
 function loadPersistedState(): boolean {
-  try {
-    const data = JSON.parse(readFileSync(settingsPath(), "utf8")) as Record<string, unknown>;
-    if (typeof data.gitleaks === "boolean") return data.gitleaks;
-    if (data.gitleaks && typeof data.gitleaks === "object" && typeof (data.gitleaks as { enabled?: unknown }).enabled === "boolean") {
-      return (data.gitleaks as { enabled: boolean }).enabled;
-    }
-  } catch {
-    // Ignore read or parse errors
-  }
-  return true;
+  return readToggle(SETTINGS_KEY, true);
 }
 
-function savePersistedState(enabled: boolean): void {
-  const path = settingsPath();
-  let data: Record<string, unknown> = {};
-  try {
-    data = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-  } catch {
-    data = {};
-  }
-  data.gitleaks = enabled;
-  try {
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`, "utf8");
-  } catch {
-    // Ignore write failures
-  }
+function savePersistedState(enabled: boolean): SettingsResult {
+  return writeToggle(SETTINGS_KEY, enabled);
 }
+
+registerSettingValidator(SETTINGS_KEY, toggleValidator);
 
 type GitleaksFinding = {
   RuleID?: string;
@@ -358,15 +343,50 @@ function extractTextFromToolResult(event: unknown): string {
 export default function (pi: ExtensionAPI) {
   let enabled = loadPersistedState();
 
-  function setEnabled(next: boolean) {
+  /**
+   * Apply the toggle even when persisting fails: the guard state should match
+   * what the user asked for now, but the failure must not look like a save.
+   */
+  function setEnabled(next: boolean, ctx?: ExtensionContext): SettingsResult {
     enabled = next;
-    savePersistedState(enabled);
+    const saved = savePersistedState(enabled);
+    if (!saved.ok && ctx) {
+      notify(
+        ctx,
+        `Gitleaks guard is ${enabled ? "on" : "off"} for this session, but the setting could not be saved: ${saved.error}`,
+        "error",
+      );
+    }
+    return saved;
   }
 
   function updateStatus(ctx: ExtensionContext) {
     if (ctx.hasUI) ctx.ui.setStatus("gitleaks", formatToggleStatus(ctx.ui.theme, "Gitleaks", enabled));
   }
-  pi.on("session_start", (_event, ctx) => updateStatus(ctx));
+
+  let unwatchSettings: (() => void) | undefined;
+  function stopWatching() {
+    unwatchSettings?.();
+    unwatchSettings = undefined;
+  }
+
+  pi.on("session_start", (_event, ctx) => {
+    updateStatus(ctx);
+    for (const warning of settingWarnings([SETTINGS_KEY])) {
+      notify(ctx, warning, "warning");
+    }
+    // Another Pi window may toggle the guard while this one is open.
+    stopWatching();
+    unwatchSettings = watchSettings(({ keys, settings }) => {
+      if (!keys.includes(SETTINGS_KEY)) return;
+      enabled = parseToggle(settings[SETTINGS_KEY], true);
+      updateStatus(ctx);
+    });
+  });
+
+  pi.on("session_shutdown", () => {
+    stopWatching();
+  });
 
   pi.registerCommand("gitleaks", {
     description: "Enable or disable gitleaks prompt scanning",
@@ -377,11 +397,11 @@ export default function (pi: ExtensionAPI) {
     handler: async (args, ctx) => {
       const arg = args.trim().toLowerCase();
       if (arg === "" || arg === "toggle") {
-        setEnabled(!enabled);
+        setEnabled(!enabled, ctx);
       } else if (arg === "on" || arg === "enable") {
-        setEnabled(true);
+        setEnabled(true, ctx);
       } else if (arg === "off" || arg === "disable") {
-        setEnabled(false);
+        setEnabled(false, ctx);
       } else if (arg !== "status") {
         notify(ctx, `Unknown argument "${arg}". Use /gitleaks [on|off|status].`, "warning");
         return;

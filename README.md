@@ -19,6 +19,7 @@ Pi extensions and agent configuration.
 │   │   ├── model-list.ts
 │   │   ├── model-picker.ts
 │   │   ├── reviewer.ts
+│   │   ├── settings.ts
 │   │   └── status-ui.ts
 │   ├── advisor.ts
 │   ├── freehand-like.md
@@ -199,7 +200,8 @@ It:
 - lets you configure and persist the reviewer model across sessions in `~/.pi/agent/settings.json` under `"reviewer": { "model": "<provider>/<id>" }` (defaults to the active session model when unset)
 - launches a separate `pi` subagent process (`--mode json -p --no-session --tools read,grep,find,ls,bash`) with an isolated context window
 - automatically detects and follows any installed code-review skill (such as `code-review`) loaded in the session; falls back to `extensions/reviewer.md` only when no code-review skill is present
-- exposes a `review` tool so the active model can request an independent review of its own work
+- exposes a `review` tool so the active model can request an independent review of its own work; in interactive sessions the tool returns immediately and posts the findings as a message that starts the next turn, so a slow review never blocks the session
+- lets the active model steer a running review with the tool's `steer` (and optional `reviewId`) parameter: the message is handed to the reviewer subagent through a bridge extension and delivered before its next model call
 - prevents recursive reviewer invocations inside the reviewer subagent
 
 Usage from a Pi session:
@@ -415,4 +417,11 @@ pi
 
 - `gitleaks-guard.ts` needs the `gitleaks` binary unless `GITLEAKS_PATH` points to one.
 - `litellm.ts` writes its gateway config to `~/.pi/agent/litellm.json` and its model cache to `~/.pi/agent/litellm-models.json`. Override the latter with `modelsFile` in the config or `LITELLM_MODELS_FILE`.
-- Persistence across sessions for FreeHand mode (`freehand`), Gitleaks guard (`gitleaks`), LiteLLM model selection (`litellm.model`, `defaultProvider`, `defaultModel`), and reviewer model selection (`reviewer.model`) is stored directly in Pi's global `~/.pi/agent/settings.json`.
+- Persistence across sessions for FreeHand mode (`freehand`), Gitleaks guard (`gitleaks`), LiteLLM model selection (`litellm.model`, `defaultProvider`, `defaultModel`), reviewer model selection (`reviewer.model`), and the advisor config (`advisor`) is stored in Pi's global `~/.pi/agent/settings.json`.
+- Every extension reads and writes that file through `extensions/lib/settings.ts`, which:
+  - only touches its own top-level key, so one extension can never drop another's settings,
+  - serializes writes with a `settings.json.lock` file, so two open Pi windows cannot lose each other's updates (a lock older than 5s from a crashed process is broken automatically),
+  - writes to `settings.json.tmp-<pid>-<ts>`, fsyncs it, and renames it into place, so a crash cannot leave a truncated file,
+  - reports write failures (read-only home directory, unexpected JSON) as a notification instead of silently not saving,
+  - re-reads the file when another session changes a relevant key, so `/freehand`, `/gitleaks`, `/advisor`, and `/review model` converge across windows without `/reload`,
+  - validates known keys: a malformed value is reported once per session ("settings.json \"advisor\": \"minSeverity\" must be one of ...") and never blocks startup or overwrites the file.

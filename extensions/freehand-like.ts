@@ -17,8 +17,8 @@
  * Load automatically from .pi/extensions/ (project-local) or with:
  *   pi -e .pi/extensions/freehand-like.ts
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   formatSkillsForPrompt,
   getAgentDir,
@@ -28,52 +28,39 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { formatToggleStatus } from "./lib/status-ui.ts";
+import {
+  parseToggle,
+  readToggle,
+  registerSettingValidator,
+  settingWarnings,
+  toggleValidator,
+  watchSettings,
+  writeToggle,
+  type SettingsResult,
+} from "./lib/settings.ts";
 
 // FreeHand's model-facing prompt lives beside this extension so it can be edited
 // without touching the harness code. `/reload` picks up changes.
 const PROMPT = readFileSync(new URL("./freehand-like.md", import.meta.url), "utf8").trim();
 
-const SETTINGS_FILE = "settings.json";
 const CONTEXT_TOOL = "context";
 const FILE_TOOLS = new Set(["read", "edit", "write"]);
 const MCP_PREFIX = "mcp__";
 const MCP_RESOURCE_TOOLS = ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
+const SETTINGS_KEY = "freehand";
 
 type McpConfig = Record<string, unknown>;
 
-function settingsPath(): string {
-  return join(getAgentDir(), SETTINGS_FILE);
-}
-
+/** Enabled unless the user turned it off; `freehand` stays a bare boolean. */
 function loadPersistedState(): boolean {
-  try {
-    const data = JSON.parse(readFileSync(settingsPath(), "utf8")) as Record<string, unknown>;
-    if (typeof data.freehand === "boolean") return data.freehand;
-    if (data.freehand && typeof data.freehand === "object" && typeof (data.freehand as { enabled?: unknown }).enabled === "boolean") {
-      return (data.freehand as { enabled: boolean }).enabled;
-    }
-  } catch {
-    // Ignore read or parse errors
-  }
-  return true;
+  return readToggle(SETTINGS_KEY, true);
 }
 
-function savePersistedState(enabled: boolean): void {
-  const path = settingsPath();
-  let data: Record<string, unknown> = {};
-  try {
-    data = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-  } catch {
-    data = {};
-  }
-  data.freehand = enabled;
-  try {
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`, "utf8");
-  } catch {
-    // Ignore write failures
-  }
+function savePersistedState(enabled: boolean): SettingsResult {
+  return writeToggle(SETTINGS_KEY, enabled);
 }
+
+registerSettingValidator(SETTINGS_KEY, toggleValidator);
 
 /**
  * Read one mcp.json. Configuration errors are left to pi's built-in MCP loader;
@@ -331,8 +318,8 @@ export default function (pi: ExtensionAPI) {
     pi.setActiveTools(kept);
   }
 
-  function setEnabled(next: boolean) {
-    savePersistedState(next);
+  /** Apply the mode in this session. Never writes settings. */
+  function applyEnabled(next: boolean) {
     if (next === enabled) return;
     enabled = next;
     registerContextTool(enabled ? "direct" : "hidden");
@@ -349,14 +336,50 @@ export default function (pi: ExtensionAPI) {
     lastMeter = null;
   }
 
+  /**
+   * The toggle is applied even when persisting fails: the user's intent wins for
+   * this session, but the failure is reported instead of looking like a save.
+   */
+  function setEnabled(next: boolean, ctx?: ExtensionContext) {
+    const saved = savePersistedState(next);
+    applyEnabled(next);
+    if (!saved.ok && ctx?.hasUI) {
+      ctx.ui.notify(
+        `FreeHand mode is ${next ? "on" : "off"} for this session, but the setting could not be saved: ${saved.error}`,
+        "error",
+      );
+    }
+  }
+
   registerContextTool(enabled ? "direct" : "hidden");
 
   function updateStatus(ctx: ExtensionContext) {
     if (ctx.hasUI) ctx.ui.setStatus("freehand", formatToggleStatus(ctx.ui.theme, "FreeHand", enabled));
   }
+
+  let unwatchSettings: (() => void) | undefined;
+  function stopWatching() {
+    unwatchSettings?.();
+    unwatchSettings = undefined;
+  }
+
   pi.on("session_start", (_event, ctx) => {
     if (enabled) applyFreeHandTools();
     updateStatus(ctx);
+    for (const warning of settingWarnings([SETTINGS_KEY])) {
+      if (ctx.hasUI) ctx.ui.notify(warning, "warning");
+    }
+    // Another Pi window may toggle FreeHand while this one is open.
+    stopWatching();
+    unwatchSettings = watchSettings(({ keys, settings }) => {
+      if (!keys.includes(SETTINGS_KEY)) return;
+      applyEnabled(parseToggle(settings[SETTINGS_KEY], true));
+      updateStatus(ctx);
+    });
+  });
+
+  pi.on("session_shutdown", () => {
+    stopWatching();
   });
 
   pi.registerCommand("freehand", {
@@ -368,11 +391,11 @@ export default function (pi: ExtensionAPI) {
     handler: async (args, ctx) => {
       const arg = args.trim().toLowerCase();
       if (arg === "" || arg === "toggle") {
-        setEnabled(!enabled);
+        setEnabled(!enabled, ctx);
       } else if (arg === "on" || arg === "enable") {
-        setEnabled(true);
+        setEnabled(true, ctx);
       } else if (arg === "off" || arg === "disable") {
-        setEnabled(false);
+        setEnabled(false, ctx);
       } else if (arg !== "status") {
         ctx.ui.notify(`Unknown argument "${arg}". Use /freehand [on|off|status].`, "warning");
         return;

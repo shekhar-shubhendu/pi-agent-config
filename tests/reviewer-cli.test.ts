@@ -280,10 +280,18 @@ test(
     const customMsg = reviewMsgEvent.message as { content?: string };
     assert.match(customMsg.content ?? "", /VERDICT: Approve/);
 
-    // 3. Main model invokes the `review` tool to review its work
-    const agentEndPromise = s1.waitForNew((e) => e.type === "agent_end");
+    // 3. Main model invokes the `review` tool to review its work.
+    // The tool returns immediately; findings arrive as a posted message that
+    // starts the next turn, so wait for that message instead of agent_end.
+    const toolReviewMsgPromise = s1.waitForNew(
+      (e) =>
+        e.type === "message_end" &&
+        typeof e.message === "object" &&
+        e.message !== null &&
+        (e.message as { customType?: string }).customType === "reviewer-result",
+    );
     s1.send({ type: "prompt", message: "Please call-review-tool on your work." });
-    const agentEndEvent = await agentEndPromise;
+    const toolReviewMsgEvent = await toolReviewMsgPromise;
 
     const revReqsAfterTool = captured.filter((r) => r.model === "reviewer-model");
     assert.equal(revReqsAfterTool.length, 2, "model tool call should spawn reviewer subagent on reviewer-model");
@@ -292,9 +300,8 @@ test(
     assert.match(toolSubagentText, /edge cases/);
     assert.match(toolSubagentText, /unstaged/i);
 
-    const endMessages = (agentEndEvent.messages ?? []) as Array<{ role?: string; content?: unknown }>;
-    const finalAssistant = endMessages.findLast((m) => m.role === "assistant");
-    assert.match(messageText(finalAssistant?.content), /VERDICT: Approve/);
+    const toolMsg = toolReviewMsgEvent.message as { content?: string };
+    assert.match(toolMsg.content ?? "", /VERDICT: Approve/);
 
     s1.child.kill();
 

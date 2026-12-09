@@ -31,11 +31,11 @@ import { fetchLiteLlmModels, type ChatModel } from "./lib/litellm-models.ts";
 import { DEFAULT_LITELLM_RETRY_POLICY, retryDelaysFromPolicy } from "./lib/litellm-retry.ts";
 import { createRouter } from "./lib/litellm-router.ts";
 import { formatLiteLlmStatus, type LiteLlmStatusState } from "./lib/status-ui.ts";
+import { mutateSettings, readSettings, type SettingsResult } from "./lib/settings.ts";
 
 const PROVIDER_ID = "litellm";
 const DEFAULT_API_KEY_ENV = "LITELLM_API_KEY";
 const CONFIG_FILE = "litellm.json";
-const SETTINGS_FILE = "settings.json";
 const DEFAULT_MODELS_FILE = "litellm-models.json";
 
 type LiteLlmConfig = {
@@ -89,46 +89,33 @@ function normalizeBaseUrl(value: string): string {
   return url.toString().replace(/\/$/, "");
 }
 
-function settingsPath(): string {
-  return join(getAgentDir(), SETTINGS_FILE);
-}
-
+/** The model last selected through Pi, which may predate the current catalog. */
 function loadPersistedModel(activeProvider: string): string | undefined {
-  try {
-    const data = JSON.parse(readFileSync(settingsPath(), "utf8")) as Record<string, unknown>;
-    if (data.litellm && typeof data.litellm === "object" && typeof (data.litellm as { model?: unknown }).model === "string") {
-      const model = (data.litellm as { model: string }).model.trim();
-      if (model) return model;
-    }
-    if (data.defaultProvider === activeProvider && typeof data.defaultModel === "string") {
-      const model = data.defaultModel.trim();
-      if (model) return model;
-    }
-  } catch {
-    // Ignore read or parse errors
+  const data = readSettings();
+  if (data.litellm && typeof data.litellm === "object" && typeof (data.litellm as { model?: unknown }).model === "string") {
+    const model = (data.litellm as { model: string }).model.trim();
+    if (model) return model;
+  }
+  if (data.defaultProvider === activeProvider && typeof data.defaultModel === "string") {
+    const model = data.defaultModel.trim();
+    if (model) return model;
   }
   return undefined;
 }
 
-function savePersistedModel(activeProvider: string, modelId: string): void {
-  const path = settingsPath();
-  let data: Record<string, unknown> = {};
-  try {
-    data = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-  } catch {
-    data = {};
-  }
-  const litellmBlock = typeof data.litellm === "object" && data.litellm !== null ? (data.litellm as Record<string, unknown>) : {};
-  litellmBlock.model = modelId;
-  data.litellm = litellmBlock;
-  data.defaultProvider = activeProvider;
-  data.defaultModel = modelId;
-  try {
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`, "utf8");
-  } catch {
-    // Ignore write failures
-  }
+/**
+ * Persist both the provider-scoped block and Pi's own default selection, in one
+ * locked read-modify-write so the two can never disagree after a crash.
+ */
+function savePersistedModel(activeProvider: string, modelId: string): SettingsResult {
+  return mutateSettings((current) => {
+    const litellmBlock =
+      typeof current.litellm === "object" && current.litellm !== null
+        ? { ...(current.litellm as Record<string, unknown>) }
+        : {};
+    litellmBlock.model = modelId;
+    return { litellm: litellmBlock, defaultProvider: activeProvider, defaultModel: modelId };
+  });
 }
 
 function loadConfig(): LiteLlmConfig | undefined {
@@ -323,7 +310,10 @@ export default function (pi: ExtensionAPI) {
     if (config && event.model?.provider === activeProvider) {
       if (config.model !== event.model.id) {
         config.model = event.model.id;
-        savePersistedModel(activeProvider, event.model.id);
+        const saved = savePersistedModel(activeProvider, event.model.id);
+        if (!saved.ok && ctx.hasUI) {
+          ctx.ui.notify(`LiteLLM model is active but could not be saved: ${saved.error}`, "error");
+        }
       }
     }
   });
@@ -418,7 +408,14 @@ export default function (pi: ExtensionAPI) {
             return;
           }
           config.model = target.id;
-          savePersistedModel(activeProvider, target.id);
+          const saved = savePersistedModel(activeProvider, target.id);
+          if (!saved.ok) {
+            ctx.ui.notify(
+              `LiteLLM model set to ${activeProvider}/${target.id} for this session, but the selection could not be saved: ${saved.error}`,
+              "error",
+            );
+            return;
+          }
           ctx.ui.notify(`LiteLLM model set to ${activeProvider}/${target.id} (persisted across sessions in settings.json).`, "info");
         } catch (error) {
           ctx.ui.notify(`Failed to set model: ${error instanceof Error ? error.message : String(error)}`, "error");

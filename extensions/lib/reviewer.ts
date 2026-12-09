@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, rmdirSync, unlinkSync } from "node:fs";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -9,6 +9,7 @@ export {
   type ModelCandidate,
   type ResolveModelResult,
 } from "./model-list.ts";
+import { mutateSettings, readSettings, registerSettingValidator } from "./settings.ts";
 
 export const REVIEWER_SUBAGENT_ENV = "PI_REVIEWER_SUBAGENT";
 export const REVIEWER_READ_ONLY_TOOLS = ["read", "grep", "find", "ls", "bash"] as const;
@@ -67,6 +68,40 @@ export interface ReviewMessage {
 
 export type ReviewStatus = "pending" | "running" | "completed" | "failed" | "aborted";
 
+/**
+ * Loaded inside the reviewer subagent (`-e`), it forwards lines appended to the
+ * steering file as steering messages for the running review.
+ */
+const STEER_BRIDGE_SOURCE = `import { readFileSync } from "node:fs";
+
+export default function (pi) {
+  const file = process.env.PI_REVIEW_STEER_FILE;
+  if (!file) return;
+  let offset = 0;
+  const timer = setInterval(() => {
+    let data = "";
+    try {
+      data = readFileSync(file, "utf8");
+    } catch {
+      return;
+    }
+    if (data.length <= offset) return;
+    const fresh = data.slice(offset);
+    offset = data.length;
+    for (const line of fresh.split("\\n")) {
+      const text = line.trim();
+      if (!text) continue;
+      try {
+        pi.sendUserMessage(text, { deliverAs: "steer" });
+      } catch {
+        // The run may already have settled; a dropped steer is not fatal.
+      }
+    }
+  }, 250);
+  timer.unref?.();
+}
+`;
+
 export interface ReviewRunResult {
   target: string;
   targetSummary: string;
@@ -102,61 +137,76 @@ export interface RunReviewSubagentOptions {
   piCommand?: { command: string; args: string[] };
   env?: NodeJS.ProcessEnv;
   postExitCloseGraceMs?: number;
+  /**
+   * Called once the reviewer process is running, with a handle the caller can use
+   * to steer it. Steering is delivered to the subagent through a small bridge
+   * extension, because `--mode json` exposes no other input channel.
+   */
+  onSpawn?: (handle: ReviewSteerHandle) => void;
+}
+
+export interface ReviewSteerHandle {
+  /** Queue a steering message for the running reviewer. Returns false if it stopped. */
+  steer(text: string): boolean;
 }
 
 export function loadPersistedReviewerModel(settingsFilePath: string): string | undefined {
-  try {
-    const data = JSON.parse(readFileSync(settingsFilePath, "utf8")) as Record<string, unknown>;
-    if (typeof data.reviewer === "string") {
-      const trimmed = data.reviewer.trim();
+  const value = readSettings(settingsFilePath).reviewer;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed || undefined;
+  }
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const model = (value as { model?: unknown }).model;
+    if (typeof model === "string") {
+      const trimmed = model.trim();
       return trimmed || undefined;
     }
-    if (data.reviewer && typeof data.reviewer === "object") {
-      const model = (data.reviewer as { model?: unknown }).model;
-      if (typeof model === "string") {
-        const trimmed = model.trim();
-        return trimmed || undefined;
-      }
-    }
-  } catch {
-    // Ignore missing or unreadable settings.json
   }
   return undefined;
 }
 
+/**
+ * A malformed `reviewer` value falls back to the session model instead of
+ * stopping Pi; the extension reports it once per session via `settingWarnings`.
+ */
+registerSettingValidator("reviewer", (value) => {
+  if (typeof value === "string") return value.trim() ? undefined : 'must be a "provider/model" string';
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return 'must be a "provider/model" string or an object such as { "model": "provider/model" }';
+  }
+  const model = (value as Record<string, unknown>).model;
+  if (model !== undefined && (typeof model !== "string" || !model.trim())) {
+    return '"model" must be a "provider/model" string';
+  }
+  return undefined;
+});
+
+/**
+ * Persist (or clear, with `undefined`) the reviewer model under `reviewer`.
+ * Throws on failure so the command handler can show the error; the write itself
+ * is atomic and serialized against other Pi sessions by the settings store.
+ */
 export function savePersistedReviewerModel(settingsFilePath: string, model: string | undefined): void {
-  let data: Record<string, unknown> = {};
-  try {
-    const parsed = JSON.parse(readFileSync(settingsFilePath, "utf8"));
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      data = parsed as Record<string, unknown>;
-    }
-  } catch {
-    data = {};
-  }
-
   const trimmed = model?.trim();
-  if (trimmed) {
+  const result = mutateSettings((current) => {
     const existing =
-      data.reviewer && typeof data.reviewer === "object" && !Array.isArray(data.reviewer)
-        ? ({ ...(data.reviewer as Record<string, unknown>) })
+      current.reviewer && typeof current.reviewer === "object" && !Array.isArray(current.reviewer)
+        ? { ...(current.reviewer as Record<string, unknown>) }
         : {};
-    existing.model = trimmed;
-    data.reviewer = existing;
-  } else if (data.reviewer && typeof data.reviewer === "object" && !Array.isArray(data.reviewer)) {
-    const existing = { ...(data.reviewer as Record<string, unknown>) };
-    delete existing.model;
-    if (Object.keys(existing).length === 0) {
-      delete data.reviewer;
-    } else {
-      data.reviewer = existing;
-    }
-  } else {
-    delete data.reviewer;
-  }
 
-  mkdirSync(dirname(settingsFilePath), { recursive: true });
-  writeFileSync(settingsFilePath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+    if (trimmed) {
+      existing.model = trimmed;
+      return { reviewer: existing };
+    }
+    if (current.reviewer && typeof current.reviewer === "object" && !Array.isArray(current.reviewer)) {
+      delete existing.model;
+      return { reviewer: Object.keys(existing).length === 0 ? undefined : existing };
+    }
+    return { reviewer: undefined };
+  }, { path: settingsFilePath });
+
+  if (!result.ok) throw new Error(result.error);
 }
 
 export function shortModelLabel(modelSpec: string | undefined): string {
@@ -671,10 +721,19 @@ export async function runReviewSubagent(options: RunReviewSubagentOptions): Prom
 
   let tmpDir: string | null = null;
   let tmpPromptPath: string | null = null;
+  let steerPath: string | null = null;
 
   try {
-    if (useFallbackSystemPrompt && options.basePrompt.trim()) {
+    if (options.onSpawn) {
       tmpDir = await mkdtemp(join(tmpdir(), "pi-reviewer-"));
+      steerPath = join(tmpDir, "steer.jsonl");
+      await writeFile(steerPath, "", { encoding: "utf8", mode: 0o600 });
+      const bridgePath = join(tmpDir, "steer-bridge.ts");
+      await writeFile(bridgePath, STEER_BRIDGE_SOURCE, { encoding: "utf8", mode: 0o600 });
+      args.push("-e", bridgePath);
+    }
+    if (useFallbackSystemPrompt && options.basePrompt.trim()) {
+      tmpDir ??= await mkdtemp(join(tmpdir(), "pi-reviewer-"));
       tmpPromptPath = join(tmpDir, "reviewer-prompt.md");
       await writeFile(tmpPromptPath, options.basePrompt, { encoding: "utf8", mode: 0o600 });
       args.push("--append-system-prompt", tmpPromptPath);
@@ -800,6 +859,7 @@ export async function runReviewSubagent(options: RunReviewSubagentOptions): Prom
             env: {
               ...(options.env ?? process.env),
               [REVIEWER_SUBAGENT_ENV]: "1",
+              ...(steerPath ? { PI_REVIEW_STEER_FILE: steerPath } : {}),
             },
           });
         } catch (error) {
@@ -849,6 +909,19 @@ export async function runReviewSubagent(options: RunReviewSubagentOptions): Prom
         proc.on("error", (error) => {
           finish({ code: null, signal: null, spawnError: error });
         });
+
+        if (options.onSpawn && steerPath) {
+          const file = steerPath;
+          options.onSpawn({
+            steer(text: string) {
+              if (settled || closed) return false;
+              const line = text.replace(/\s+/g, " ").trim();
+              if (!line) return false;
+              appendFileSync(file, `${line}\n`, { encoding: "utf8", mode: 0o600 });
+              return true;
+            },
+          });
+        }
 
         if (options.signal) {
           if (options.signal.aborted) abortProcess();

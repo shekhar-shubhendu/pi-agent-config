@@ -13,5 +13,8 @@
 
 - TypeScript is run directly via Node's type stripping; no build step.
 - Add or change behavior in `extensions/` (or `bin/` for install logic).
+- Read or write Pi's `settings.json` only through `extensions/lib/settings.ts`
+  (`readSettings`, `updateSetting`, `readToggle`/`writeToggle`, `watchSettings`).
+  Do not add new `readFileSync`/`writeFileSync` round-trips over that file.
 - Add a matching test under `tests/` when changing behavior.
 - Do not make any commits.

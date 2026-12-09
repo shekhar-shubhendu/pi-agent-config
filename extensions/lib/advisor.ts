@@ -7,7 +7,7 @@
  * without a model or a running Pi session.
  */
 
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readSettings, registerSettingValidator, updateSetting } from "./settings.ts";
 
 export type AdvisorSeverity = "none" | "aside" | "concern" | "blocker";
 
@@ -95,41 +95,44 @@ export type AdvisorSaveResult = { ok: true } | { ok: false; error: string };
  * broken settings file must not stop Pi from starting.
  */
 export function loadAdvisorConfigFromFile(path: string): AdvisorConfig {
-  try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown> | null;
-    return parseAdvisorConfig(parsed && typeof parsed === "object" ? parsed.advisor : undefined);
-  } catch {
-    return { ...DEFAULT_ADVISOR_CONFIG };
-  }
+  return parseAdvisorConfig(readSettings(path).advisor);
 }
+
+/**
+ * Values that look wrong are reported once per session by the extension (see
+ * `settingWarnings`) instead of silently falling back to a default.
+ */
+registerSettingValidator("advisor", (value) => {
+  if (typeof value === "boolean") return undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return 'must be true/false or an object such as { "enabled": true, "minSeverity": "concern" }';
+  }
+  const data = value as Record<string, unknown>;
+  if (data.enabled !== undefined && typeof data.enabled !== "boolean") {
+    return '"enabled" must be true or false';
+  }
+  if (data.model !== undefined && (typeof data.model !== "string" || !data.model.trim())) {
+    return '"model" must be a "provider/model" string';
+  }
+  if (data.minSeverity !== undefined && !isAdvisorSeverity(data.minSeverity)) {
+    return '"minSeverity" must be one of none, aside, concern, blocker';
+  }
+  for (const key of ["maxNotesPerRun", "timeoutMs", "maxTokens"] as const) {
+    if (data[key] !== undefined && typeof data[key] !== "number") {
+      return `"${key}" must be a number`;
+    }
+  }
+  return undefined;
+});
 
 /**
  * Persist the advisor config under `advisor`, preserving every other key.
  * Refuses to write when the existing file is not a JSON object, so a typo in
  * settings.json cannot silently wipe the rest of the user's configuration.
- * Writes through a temp file so an interrupted write cannot truncate it.
+ * The write goes through the shared settings store, which is atomic and
+ * serialized against other Pi sessions.
  */
 export function saveAdvisorConfigToFile(path: string, config: AdvisorConfig): AdvisorSaveResult {
-  let settings: Record<string, unknown> = {};
-  if (existsSync(path)) {
-    let raw: string;
-    try {
-      raw = readFileSync(path, "utf8");
-    } catch (error) {
-      return { ok: false, error: `Cannot read ${path}: ${error instanceof Error ? error.message : String(error)}` };
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      return { ok: false, error: `${path} is not valid JSON; not saving. Fix the file, then retry.` };
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { ok: false, error: `${path} is not a JSON object; not saving. Fix the file, then retry.` };
-    }
-    settings = parsed as Record<string, unknown>;
-  }
-
   const value: Record<string, unknown> = {
     enabled: config.enabled,
     minSeverity: config.minSeverity,
@@ -138,16 +141,8 @@ export function saveAdvisorConfigToFile(path: string, config: AdvisorConfig): Ad
     maxTokens: config.maxTokens,
   };
   if (config.model) value.model = config.model;
-  settings.advisor = value;
-
-  try {
-    const tmp = `${path}.tmp-${process.pid}`;
-    writeFileSync(tmp, `${JSON.stringify(settings, null, 2)}\n`, "utf8");
-    renameSync(tmp, path);
-  } catch (error) {
-    return { ok: false, error: `Cannot write ${path}: ${error instanceof Error ? error.message : String(error)}` };
-  }
-  return { ok: true };
+  const result = updateSetting("advisor", value, { path });
+  return result.ok ? { ok: true } : { ok: false, error: result.error };
 }
 
 export interface AdvisorCompletion {

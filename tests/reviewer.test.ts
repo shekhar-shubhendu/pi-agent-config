@@ -363,6 +363,52 @@ test("runReviewSubagent streams NDJSON events, sets recursion guard env, and sup
   assert.match(badCwd.errorMessage ?? "", /does not exist/);
 });
 
+test("runReviewSubagent exposes a steering handle that reaches the subagent", { timeout: 15000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-reviewer-steer-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const seenFile = join(dir, "steer-seen.txt");
+  const fakePi = join(dir, "fake-pi-steer.mjs");
+  await writeFile(
+    fakePi,
+    `
+    import { readFileSync, writeFileSync } from "node:fs";
+    const steerFile = process.env.PI_REVIEW_STEER_FILE;
+    setTimeout(() => {
+      let data = "";
+      try { data = readFileSync(steerFile, "utf8"); } catch {}
+      writeFileSync(process.env.STEER_SEEN_FILE, data);
+      process.stdout.write(JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "stop",
+          usage: { input: 1, output: 1 },
+          content: [{ type: "text", text: "done" }],
+        },
+      }) + "\\n");
+      process.exit(0);
+    }, 400);
+    `,
+  );
+
+  let steered = false;
+  const res = await runReviewSubagent({
+    target: "staged",
+    basePrompt: "Review carefully.",
+    cwd: dir,
+    env: { ...process.env, STEER_SEEN_FILE: seenFile },
+    piCommand: { command: process.execPath, args: [fakePi] },
+    onSpawn: (handle) => {
+      steered = handle.steer("focus on the auth branch");
+    },
+  });
+
+  assert.equal(res.status, "completed");
+  assert.equal(steered, true, "onSpawn should hand out a live steering handle");
+  assert.match(await readFile(seenFile, "utf8"), /focus on the auth branch/);
+});
+
 test("runReviewSubagent captures routed model on message_start and does not hang on leaked child stdout", { timeout: 15000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pi-reviewer-routed-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
