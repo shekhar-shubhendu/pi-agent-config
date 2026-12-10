@@ -1015,7 +1015,7 @@ export default function (pi: ExtensionAPI) {
     label: "Review",
     description: [
       "Launch an independent code reviewer subagent (using the user's configured reviewer model) to review changes, PRs, commits, or files.",
-      "It runs in the background: this call returns immediately and the findings arrive later as a follow-up message. Continue working, or use `steer` to redirect a running review.",
+      "This call returns immediately: the reviewer runs asynchronously and its findings arrive later as a follow-up message that starts your next turn. Do not sleep, poll or re-call this tool to wait for the review; end your turn and the findings will come to you.",
       "If a code-review skill is installed in the session, the reviewer automatically follows that skill.",
       "Use this to get an independent review of your work before finishing significant changes or whenever a review is requested.",
     ].join(" "),
@@ -1023,6 +1023,8 @@ export default function (pi: ExtensionAPI) {
     promptGuidelines: [
       "Use the `review` tool to have the configured reviewer subagent inspect your work (e.g., target: 'uncommitted', 'staged', 'branch', 'pr 123', or specific files/changes).",
       "Provide concise context or specific concerns in `focus` when helpful.",
+      "Reviewing is asynchronous: once the `review` call returns, there is nothing to wait for in this turn. Do not sleep, poll or re-call the tool to check on it; end your turn and the findings arrive as a follow-up message that starts your next turn.",
+      "Only use `steer` to redirect a review that is already running, not to check whether it finished.",
     ],
     parameters: ReviewToolParams,
 
@@ -1057,9 +1059,9 @@ export default function (pi: ExtensionAPI) {
       const requestedTarget = params.target;
 
       // The review runs detached from this tool call. In interactive sessions the
-      // turn ends immediately so the user can keep chatting; the findings are
-      // posted as a message that starts the next turn. Print/RPC sessions exit as
-      // soon as the turn ends, so there the tool still waits for the result.
+      // turn ends immediately and the findings are posted as a message that starts
+      // the next turn; print/RPC sessions exit when the turn ends, so there the
+      // tool waits for the result instead.
       const reviewTask = (async () => {
         const { result } = await runReview({
           source: "tool",
@@ -1084,8 +1086,8 @@ export default function (pi: ExtensionAPI) {
         const rawText = isError ? buildReviewFailureText(result) : result.output || "(no output)";
         const finalText = truncateModelOutput(rawText);
 
-        // Post the findings so they reach the main agent (and the transcript)
-        // without the tool call having had to stay open for minutes.
+        // Deliver the findings as a message that starts the main agent's next
+        // turn; the review tool call already returned long before this.
         pi.sendMessage<ReviewDetails>(
           {
             customType: REVIEW_MESSAGE_TYPE,
@@ -1109,7 +1111,7 @@ export default function (pi: ExtensionAPI) {
           content: [
             {
               type: "text",
-              text: "Review started in the background. This call returned immediately so you can keep working; the findings will arrive as a follow-up message that starts your next turn. Use the `steer` parameter of this tool to redirect the reviewer while it runs.",
+              text: "Review started in the background and is still running. Do not sleep, poll or call `review` again to check on it: there is no result to fetch yet. End your turn (or continue unrelated work); the findings will arrive as a follow-up message that starts your next turn.",
             },
           ],
           details: {} as ReviewDetails,

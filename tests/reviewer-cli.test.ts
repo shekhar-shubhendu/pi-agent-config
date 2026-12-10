@@ -281,8 +281,8 @@ test(
     assert.match(customMsg.content ?? "", /VERDICT: Approve/);
 
     // 3. Main model invokes the `review` tool to review its work.
-    // The tool returns immediately; findings arrive as a posted message that
-    // starts the next turn, so wait for that message instead of agent_end.
+    // The tool returns immediately with async guidance; findings arrive as a
+    // posted message that starts the next turn, so wait for that message.
     const toolReviewMsgPromise = s1.waitForNew(
       (e) =>
         e.type === "message_end" &&
@@ -290,7 +290,18 @@ test(
         e.message !== null &&
         (e.message as { customType?: string }).customType === "reviewer-result",
     );
+    const toolAckPromise = s1.waitForNew(
+      (e) =>
+        e.type === "message_end" &&
+        typeof e.message === "object" &&
+        e.message !== null &&
+        (e.message as { role?: string }).role === "assistant" &&
+        messageText((e.message as { content?: unknown }).content).includes("Review started in the background"),
+    );
     s1.send({ type: "prompt", message: "Please call-review-tool on your work." });
+    const toolAckEvent = await toolAckPromise;
+    const toolAckText = messageText((toolAckEvent.message as { content?: unknown }).content);
+    assert.match(toolAckText, /Do not sleep, poll or call `review` again/);
     const toolReviewMsgEvent = await toolReviewMsgPromise;
 
     const revReqsAfterTool = captured.filter((r) => r.model === "reviewer-model");
