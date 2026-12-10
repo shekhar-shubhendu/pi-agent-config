@@ -1,0 +1,18 @@
+extensions/lib/reviewer.ts
+  h_38b5217a543620 33,378-380,980-1180
+extensions/reviewer.ts
+  h_38b5217a543620 32,38-39,96,181,217,252-436,464-465,468,509,618,630,661-676,708-710,815-819
+tests/reviewer.test.ts
+  h_38b5217a543620 17-19,124-126,523-598
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "ea3065edb0aff4fb3621ef39cd85f319e8ad606b",
+  "prompts": {},
+  "humans": {
+    "h_38b5217a543620": {
+      "author": "shekhar-shubhendu <9253059+shekhar-shubhendu@users.noreply.github.com>"
+    }
+  }
+}
