@@ -14,6 +14,9 @@ import {
   buildReviewPrompt,
   extractForwardedExtensionArgs,
   findCodeReviewSkill,
+  buildInspectorTimeline,
+  formatInspectorToolCall,
+  formatInspectorToolResult,
   formatReviewInspectorLines,
   wrapInspectorText,
   isInspectorToggleKey,
@@ -572,14 +575,14 @@ test("formatReviewInspectorLines renders empty state and active review state cle
       requestedModel: "anthropic/claude-3-5-sonnet",
       activity: "reading src/index.ts",
       outputText: "Line 1\r\n\tLine 2\r\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8\nLine 9\nLine 10",
+      status: "completed",
     },
   });
   assert.equal(active.lines.length, 14);
   assert.ok(active.lines[0].includes("uncommitted"));
   assert.ok(active.lines[1].includes("Controls:"));
   assert.ok(active.lines[1].includes("\x1b[36mEsc\x1b[0m")); // Colors preserved
-  assert.ok(active.lines[3].includes("reading src/index.ts"));
-  assert.ok(active.lines[4].includes("Live Subagent Output"));
+  assert.ok(active.lines.some((l) => l.includes("reading src/index.ts")));
   assert.equal(active.effectiveScroll, 0);
   assert.ok(active.maxScroll > 0);
 
@@ -595,4 +598,133 @@ test("formatReviewInspectorLines renders empty state and active review state cle
     },
   });
   assert.equal(scrolled.effectiveScroll, scrolled.maxScroll);
+});
+
+test("buildInspectorTimeline formats sequential tool calls and final review response", () => {
+  const timeline = buildInspectorTimeline({
+    targetSummary: "uncommitted",
+    turns: 3,
+    messages: [
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", name: "bash", arguments: { command: "git status" } },
+        ],
+      },
+      {
+        role: "toolResult",
+        content: [{ type: "text", text: "M extensions/reviewer.ts" }],
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", name: "read", arguments: { path: "extensions/reviewer.ts" } },
+        ],
+      },
+      {
+        role: "toolResult",
+        content: [{ type: "text", text: "Line 1\nLine 2\nLine 3" }],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "### Verdict: APPROVE\nLooks great!" }],
+      },
+    ],
+    status: "completed",
+  });
+
+  const fullText = timeline.join("\n");
+  assert.ok(fullText.includes("$ git status"));
+  assert.ok(fullText.includes("read extensions/reviewer.ts"));
+  assert.ok(fullText.includes("✔ ok (3 lines)"));
+  assert.ok(fullText.includes("Review Findings"));
+  assert.ok(fullText.includes("Verdict: APPROVE"));
+  assert.ok(fullText.includes("✓ Review completed"));
+});
+
+test("formatInspectorToolCall formats tool names and arguments accurately", () => {
+  assert.equal(formatInspectorToolCall("bash", { command: "git diff" }), "$ git diff");
+  assert.equal(formatInspectorToolCall("bash", { command: "git diff " + "a".repeat(150) }), "$ " + ("git diff " + "a".repeat(150)).slice(0, 120) + "…");
+  assert.equal(formatInspectorToolCall("read", { path: "src/app.ts" }), "read src/app.ts");
+  assert.equal(formatInspectorToolCall("grep", { pattern: "TODO", path: "src" }), "grep /TODO/ in src");
+  assert.equal(formatInspectorToolCall("grep", { path: "src" }), "grep in src");
+  assert.equal(formatInspectorToolCall("find", { pattern: "*.ts", path: "tests" }), "find *.ts in tests");
+  assert.equal(formatInspectorToolCall("ls", { path: "docs" }), "ls docs");
+  assert.equal(formatInspectorToolCall("custom", {}), "custom");
+  assert.equal(formatInspectorToolCall("unknown", { foo: "bar" }), "unknown {\"foo\":\"bar\"}");
+});
+
+test("formatInspectorToolResult formats single, multiline, empty results, and errors", () => {
+  assert.equal(formatInspectorToolResult([]), "✔ ok");
+  assert.equal(formatInspectorToolResult([{ type: "text", text: "single line" }]), "✔ single line");
+  assert.equal(formatInspectorToolResult([{ type: "text", text: "line 1\nline 2\nline 3" }]), "✔ ok (3 lines)");
+  assert.equal(formatInspectorToolResult([{ type: "text", text: "x".repeat(100) }]), "✔ " + "x".repeat(60) + "…");
+  assert.equal(formatInspectorToolResult([{ type: "text", text: "Error: command failed" }]), "✖ Error: command failed");
+});
+
+test("buildInspectorTimeline handles intermediate thoughts and running status", () => {
+  const timeline = buildInspectorTimeline({
+    targetSummary: "staged",
+    turns: 1,
+    messages: [
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Checking changes" },
+          { type: "toolCall", name: "bash", arguments: { command: "git status" } },
+        ],
+      },
+    ],
+    status: "running",
+  });
+  const text = timeline.join("\n");
+  assert.ok(text.includes("💭 Checking changes"));
+  assert.ok(text.includes("⚙ [1] $ git status"));
+  assert.ok(text.includes("◉ (reviewer subagent running...)"));
+});
+
+test("buildInspectorTimeline includes final review output even when assistant message has thinking parts", () => {
+  const timeline = buildInspectorTimeline({
+    targetSummary: "staged",
+    turns: 2,
+    messages: [
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", name: "bash", arguments: { command: "git diff" } },
+        ],
+      },
+      {
+        role: "toolResult",
+        content: [{ type: "text", text: "diff content" }],
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", text: "Let me ponder the architecture..." },
+          { type: "text", text: "### Verdict: APPROVE\nAll changes look solid." },
+        ],
+      },
+    ],
+    status: "running",
+  });
+  const fullText = timeline.join("\n");
+  assert.ok(fullText.includes("Review Findings"));
+  assert.ok(fullText.includes("Verdict: APPROVE"));
+});
+
+test("buildInspectorTimeline handles failed and aborted statuses", () => {
+  const failed = buildInspectorTimeline({
+    targetSummary: "staged",
+    turns: 1,
+    status: "failed",
+  });
+  assert.ok(failed.includes("✗ Review failed"));
+
+  const aborted = buildInspectorTimeline({
+    targetSummary: "staged",
+    turns: 1,
+    status: "aborted",
+  });
+  assert.ok(aborted.includes("⏹ Review aborted"));
 });

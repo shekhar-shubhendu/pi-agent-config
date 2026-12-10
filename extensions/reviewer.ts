@@ -50,7 +50,9 @@ import {
   savePersistedReviewerModel,
   shortModelLabel,
   type ActiveReviewStatusInfo,
+  type ReviewMessage,
   type ReviewRunResult,
+  type ReviewStatus,
   type SkillSummary,
 } from "./lib/reviewer.ts";
 import { selectModel, type ModelPick } from "./lib/model-picker.ts";
@@ -204,6 +206,9 @@ export default function (pi: ExtensionAPI) {
     turns: number;
     activity?: string;
     outputText?: string;
+    messages?: ReviewMessage[];
+    status?: ReviewStatus;
+    durationMs?: number;
     controller: AbortController;
     cancelledByUser: boolean;
     /** Set once the reviewer subagent is running; delivers steering messages. */
@@ -609,6 +614,9 @@ export default function (pi: ExtensionAPI) {
           entry.turns = snapshot.usage.turns;
           entry.activity = getLatestToolCallSummary(snapshot.messages);
           entry.outputText = snapshot.output;
+          entry.messages = snapshot.messages;
+          entry.status = snapshot.status;
+          entry.durationMs = snapshot.durationMs;
           if (entry.resolvedModel !== prevResolved) {
             updateStatus(params.ctx);
           }
