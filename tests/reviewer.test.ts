@@ -14,6 +14,9 @@ import {
   buildReviewPrompt,
   extractForwardedExtensionArgs,
   findCodeReviewSkill,
+  formatReviewInspectorLines,
+  wrapInspectorText,
+  isInspectorToggleKey,
   formatReviewerStatus,
   formatReviewModelDisplay,
   formatReviewWidgetTail,
@@ -118,6 +121,9 @@ test("parses /review command actions without misinterpreting filenames starting 
   assert.deepEqual(parseReviewCommand("   "), { type: "interactive" });
   assert.deepEqual(parseReviewCommand("status"), { type: "status" });
   assert.deepEqual(parseReviewCommand("help"), { type: "help" });
+  assert.deepEqual(parseReviewCommand("view"), { type: "view" });
+  assert.deepEqual(parseReviewCommand("inspect"), { type: "view" });
+  assert.deepEqual(parseReviewCommand("view src/index.ts"), { type: "review", target: "view src/index.ts" });
   assert.deepEqual(parseReviewCommand("--help"), { type: "help" });
   assert.deepEqual(parseReviewCommand("model"), { type: "model-interactive" });
   assert.deepEqual(parseReviewCommand("model clear"), { type: "model-clear" });
@@ -513,4 +519,80 @@ test("formatReviewWidgetTail drops trailing blank lines, keeps the newest lines,
   const wide = "x".repeat(20);
   assert.deepEqual(formatReviewWidgetTail(wide, 3, 10), ["x".repeat(9) + "…"]);
   assert.deepEqual(formatReviewWidgetTail("a\nb", 0, 10), []);
+});
+
+test("isInspectorToggleKey matches Ctrl+R and Kitty Super/Ctrl+R while rejecting other keys", () => {
+  assert.equal(isInspectorToggleKey("\x12"), true); // Ctrl+R
+  assert.equal(isInspectorToggleKey("\x1b[114;5u"), true); // Kitty Ctrl+R
+  assert.equal(isInspectorToggleKey("\x1b[114;9u"), true); // Kitty Super+R / Cmd+R
+
+  // Must not match Alt+R (1 + 2 = 3) or regular keys
+  assert.equal(isInspectorToggleKey("\x1b[114;3u"), false);
+  assert.equal(isInspectorToggleKey("r"), false);
+  assert.equal(isInspectorToggleKey("\x1b"), false);
+  assert.equal(isInspectorToggleKey("q"), false);
+});
+
+test("wrapInspectorText handles \r\n, tabs, ANSI sequences, and wrapping", () => {
+  const input = "short line\r\n\tindented line\n\x1b[32mcolored\x1b[0m " + "x".repeat(25);
+  const wrapped = wrapInspectorText(input, 20);
+  assert.equal(wrapped[0], "short line");
+  assert.equal(wrapped[1], "  indented line");
+  assert.equal(wrapped[2], "colored " + "x".repeat(12));
+  assert.equal(wrapped[3], "x".repeat(13));
+});
+
+test("formatReviewInspectorLines renders empty state and active review state cleanly with ANSI theme", () => {
+  const ansiTheme = {
+    fg: (color: string, t: string) => `\x1b[36m${t}\x1b[0m`,
+    bold: (t: string) => `\x1b[1m${t}\x1b[0m`,
+  };
+
+  // Empty state
+  const empty = formatReviewInspectorLines({
+    width: 80,
+    totalRows: 12,
+    scrollOffset: 0,
+    theme: ansiTheme,
+  });
+  assert.equal(empty.lines.length, 12);
+  assert.ok(empty.lines[0].includes("Reviewer Inspector"));
+  assert.ok(empty.lines[1].includes("No active reviews running"));
+  assert.equal(empty.maxScroll, 0);
+
+  // Active review state on standard 80-column terminal
+  const active = formatReviewInspectorLines({
+    width: 80,
+    totalRows: 14,
+    scrollOffset: -5, // Negative scroll offset should clamp to 0
+    theme: ansiTheme,
+    entry: {
+      targetSummary: "uncommitted",
+      turns: 2,
+      requestedModel: "anthropic/claude-3-5-sonnet",
+      activity: "reading src/index.ts",
+      outputText: "Line 1\r\n\tLine 2\r\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8\nLine 9\nLine 10",
+    },
+  });
+  assert.equal(active.lines.length, 14);
+  assert.ok(active.lines[0].includes("uncommitted"));
+  assert.ok(active.lines[1].includes("Controls:"));
+  assert.ok(active.lines[1].includes("\x1b[36mEsc\x1b[0m")); // Colors preserved
+  assert.ok(active.lines[3].includes("reading src/index.ts"));
+  assert.ok(active.lines[4].includes("Live Subagent Output"));
+  assert.equal(active.effectiveScroll, 0);
+  assert.ok(active.maxScroll > 0);
+
+  // Clamp scrollOffset high
+  const scrolled = formatReviewInspectorLines({
+    width: 60,
+    totalRows: 14,
+    scrollOffset: 9999,
+    entry: {
+      targetSummary: "staged",
+      turns: 1,
+      outputText: "A\nB\nC",
+    },
+  });
+  assert.equal(scrolled.effectiveScroll, scrolled.maxScroll);
 });

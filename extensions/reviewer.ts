@@ -29,12 +29,14 @@ import {
   type ModelRegistry,
   type Skill,
 } from "@earendil-works/pi-coding-agent";
-import { Box, Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
+import { Box, Container, Markdown, Spacer, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
   buildReviewFailureText,
   extractForwardedExtensionArgs,
   findCodeReviewSkill,
+  formatReviewInspectorLines,
+  isInspectorToggleKey,
   formatReviewerStatus,
   formatReviewModelDisplay,
   formatReviewUsage,
@@ -91,6 +93,7 @@ const COMMAND_COMPLETIONS = [
   { value: "branch", label: "branch", description: "Review current branch diff against base branch" },
   { value: "commit", label: "commit", description: "Review a commit or commit range" },
   { value: "model", label: "model", description: "Configure or view the reviewer model" },
+  { value: "view", label: "view", description: "Open review inspector overlay (Ctrl+R / Cmd+R)" },
   { value: "cancel", label: "cancel", description: "Cancel active background review(s)" },
   { value: "status", label: "status", description: "Show reviewer model and active review skill" },
   { value: "help", label: "help", description: "Show /review usage" },
@@ -175,6 +178,7 @@ function renderHelpText(): string {
     "  /review <anything>             Free-form review target / instructions",
     "  /review model [provider/id]    Pick or set the reviewer model (persisted)",
     "  /review model clear            Reset to use the active session model",
+    "  /review view                   Open review inspector overlay (Ctrl+R / Cmd+R)",
     "  /review cancel                 Cancel active background review(s)",
     "  /review status                 Show configured model and review skill",
   ].join("\n");
@@ -210,6 +214,7 @@ export default function (pi: ExtensionAPI) {
   const forwardedArgs = extractForwardedExtensionArgs(process.argv, initialCwd);
   let configuredModel = loadPersistedReviewerModel(defaultSettingsPath());
   let unwatchSettings: (() => void) | undefined;
+  let unwatchTerminalInput: (() => void) | undefined;
   let latestModelRegistry: ModelRegistry | undefined;
   let latestUiCtx: ExtensionContext | undefined;
   let reviewWidgetExpanded = false;
@@ -244,6 +249,191 @@ export default function (pi: ExtensionAPI) {
     return resolved ?? requested;
   }
 
+  let activeInspectorDone: (() => void) | undefined;
+  let activeInspectorUpdate: (() => void) | undefined;
+  let isInspectorOpening = false;
+
+  async function toggleReviewInspector(ctx?: ExtensionContext): Promise<void> {
+    if (activeInspectorDone) {
+      activeInspectorDone();
+      return;
+    }
+    const targetCtx = ctx?.hasUI ? ctx : latestUiCtx;
+    if (targetCtx) await openReviewInspector(targetCtx);
+  }
+
+  async function openReviewInspector(ctx: ExtensionContext): Promise<void> {
+    rememberUiCtx(ctx);
+    const targetCtx = ctx.hasUI ? ctx : latestUiCtx;
+    if (!targetCtx?.hasUI || isShuttingDown) return;
+
+    if (activeReviewEntries.size === 0) {
+      targetCtx.ui.notify("No active reviews to inspect.", "info");
+      return;
+    }
+
+    if (activeInspectorDone || isInspectorOpening) {
+      activeInspectorDone?.();
+      return;
+    }
+
+    if (typeof targetCtx.ui?.custom !== "function") {
+      targetCtx.ui.notify("Custom UI is not supported in this environment.", "warning");
+      return;
+    }
+
+    isInspectorOpening = true;
+    let ownDone: (() => void) | undefined;
+    let ownUpdate: (() => void) | undefined;
+
+    try {
+      await targetCtx.ui.custom<void>(
+        (tui, theme, keybindings, done) => {
+          let scrollOffset = 0;
+          let currentMaxScroll = 0;
+          let cachedWidth: number | undefined;
+          let cachedRows: number | undefined;
+          let cachedLines: string[] | undefined;
+
+          const invalidate = () => {
+            cachedWidth = undefined;
+            cachedRows = undefined;
+            cachedLines = undefined;
+          };
+
+          const onDone = () => {
+            done();
+          };
+
+          const onUpdate = () => {
+            invalidate();
+            tui.requestRender();
+          };
+
+          ownDone = onDone;
+          ownUpdate = onUpdate;
+          activeInspectorDone = onDone;
+          activeInspectorUpdate = onUpdate;
+
+          return {
+            render(width: number): string[] {
+              const totalRows =
+                (tui as unknown as { terminal?: { rows?: number } }).terminal?.rows ||
+                process.stdout.rows ||
+                24;
+
+              if (cachedLines && cachedWidth === width && cachedRows === totalRows) return cachedLines;
+              cachedWidth = width;
+              cachedRows = totalRows;
+
+              const entries = [...activeReviewEntries.values()];
+              const entry = entries.length > 0 ? entries[entries.length - 1] : undefined;
+
+              const result = formatReviewInspectorLines({
+                width,
+                totalRows,
+                entry,
+                scrollOffset,
+                theme,
+                measureWidth: visibleWidth,
+                truncate: truncateToWidth,
+              });
+
+              currentMaxScroll = result.maxScroll;
+              scrollOffset = result.effectiveScroll;
+              cachedLines = result.lines;
+              return cachedLines;
+            },
+
+            handleInput(data: string): void {
+              if (
+                data === "\x1b" ||
+                data === "q" ||
+                data === "Q" ||
+                isInspectorToggleKey(data) ||
+                keybindings.matches(data, "tui.select.cancel")
+              ) {
+                done();
+                return;
+              }
+
+              if (data === "c" || data === "C") {
+                const count = abortAllActiveReviews(true);
+                if (targetCtx.hasUI && count > 0) {
+                  targetCtx.ui.notify(
+                    count === 1 ? "Cancelled active review." : `Cancelled ${count} active reviews.`,
+                    "info",
+                  );
+                }
+                done();
+                return;
+              }
+
+              if (data === "\x1b[A" || data === "k" || keybindings.matches(data, "tui.select.up")) {
+                scrollOffset = Math.max(0, scrollOffset - 1);
+                invalidate();
+                tui.requestRender();
+                return;
+              }
+              if (data === "\x1b[B" || data === "j" || keybindings.matches(data, "tui.select.down")) {
+                scrollOffset = Math.min(currentMaxScroll, scrollOffset + 1);
+                invalidate();
+                tui.requestRender();
+                return;
+              }
+              if (data === "\x1b[5~" || data === "\x02") {
+                scrollOffset = Math.max(0, scrollOffset - 10);
+                invalidate();
+                tui.requestRender();
+                return;
+              }
+              if (data === "\x1b[6~" || data === "\x06") {
+                scrollOffset = Math.min(currentMaxScroll, scrollOffset + 10);
+                invalidate();
+                tui.requestRender();
+                return;
+              }
+              if (data === "g") {
+                scrollOffset = 0;
+                invalidate();
+                tui.requestRender();
+                return;
+              }
+              if (data === "G") {
+                scrollOffset = currentMaxScroll;
+                invalidate();
+                tui.requestRender();
+                return;
+              }
+            },
+
+            invalidate,
+
+            dispose() {
+              if (activeInspectorDone === ownDone) activeInspectorDone = undefined;
+              if (activeInspectorUpdate === ownUpdate) activeInspectorUpdate = undefined;
+            },
+          };
+        },
+        {
+          overlay: true,
+          overlayOptions: {
+            anchor: "top-left",
+            width: "100%",
+            maxHeight: "100%",
+            row: 0,
+            col: 0,
+            margin: 0,
+          },
+        },
+      );
+    } finally {
+      isInspectorOpening = false;
+      if (activeInspectorDone === ownDone) activeInspectorDone = undefined;
+      if (activeInspectorUpdate === ownUpdate) activeInspectorUpdate = undefined;
+    }
+  }
+
   function updateStatus(ctx?: ExtensionContext) {
     if (ctx) rememberUiCtx(ctx);
     const targetCtx = ctx?.hasUI ? ctx : latestUiCtx;
@@ -271,9 +461,11 @@ export default function (pi: ExtensionAPI) {
     const t = targetCtx.ui.theme;
     const lines: string[] = [];
     const perEntryBudget = Math.max(1, Math.floor(REVIEW_WIDGET_EXPAND_LINES / commandReviews.length));
-    const hint = reviewShortcutRegistered
+    const inspectHint = unwatchTerminalInput ? " · ctrl+r inspect" : "";
+    const expandHint = reviewShortcutRegistered
       ? ` · ctrl+shift+r ${reviewWidgetExpanded ? "collapse" : "expand"}`
       : "";
+    const hint = `${inspectHint}${expandHint}`;
     for (const [index, entry] of commandReviews.entries()) {
       const modelDisplay = formatReviewModelDisplay(
         entry.requestedModel,
@@ -314,6 +506,7 @@ export default function (pi: ExtensionAPI) {
       if (markCancelledByUser) entry.cancelledByUser = true;
       entry.controller.abort();
     }
+    activeInspectorUpdate?.();
     return count;
   }
 
@@ -422,6 +615,7 @@ export default function (pi: ExtensionAPI) {
           if (params.source === "command") {
             updateWidget(params.ctx);
           }
+          activeInspectorUpdate?.();
           params.onUpdate?.(snapshot);
         },
       });
@@ -433,6 +627,7 @@ export default function (pi: ExtensionAPI) {
       if (params.source === "command") {
         updateWidget(params.ctx);
       }
+      activeInspectorUpdate?.();
     }
   }
 
@@ -463,6 +658,22 @@ export default function (pi: ExtensionAPI) {
     latestModelRegistry = ctx.modelRegistry;
     updateStatus(ctx);
     updateWidget(ctx);
+    unwatchTerminalInput?.();
+    unwatchTerminalInput = undefined;
+    if (ctx.hasUI && typeof ctx.ui?.onTerminalInput === "function") {
+      const maybeUnsub = ctx.ui.onTerminalInput((data) => {
+        if (activeReviewEntries.size > 0 || activeInspectorDone) {
+          if (isInspectorToggleKey(data)) {
+            void toggleReviewInspector(ctx).catch(() => {});
+            return { consume: true };
+          }
+        }
+        return undefined;
+      });
+      if (typeof maybeUnsub === "function") {
+        unwatchTerminalInput = maybeUnsub;
+      }
+    }
     for (const warning of settingWarnings(["reviewer"])) {
       if (ctx.hasUI) ctx.ui.notify(warning, "warning");
     }
@@ -494,6 +705,9 @@ export default function (pi: ExtensionAPI) {
     isShuttingDown = true;
     unwatchSettings?.();
     unwatchSettings = undefined;
+    unwatchTerminalInput?.();
+    unwatchTerminalInput = undefined;
+    activeInspectorDone?.();
     abortAllActiveReviews(false);
     activeReviewEntries.clear();
   });
@@ -595,6 +809,11 @@ export default function (pi: ExtensionAPI) {
 
       if (action.type === "help") {
         ctx.ui.notify(renderHelpText(), "info");
+        return;
+      }
+
+      if (action.type === "view") {
+        await openReviewInspector(ctx);
         return;
       }
 

@@ -30,6 +30,7 @@ export type ReviewCommandAction =
   | { type: "model-clear" }
   | { type: "model-set"; spec: string }
   | { type: "cancel" }
+  | { type: "view" }
   | { type: "review"; target: string };
 
 export interface ReviewUsage {
@@ -373,6 +374,9 @@ export function parseReviewCommand(rawArgs: string): ReviewCommandAction {
   }
   if ((first === "cancel" || first === "stop") && !rest) {
     return { type: "cancel" };
+  }
+  if ((first === "view" || first === "inspect") && !rest) {
+    return { type: "view" };
   }
   if (first === "model") {
     if (!rest) return { type: "model-interactive" };
@@ -972,4 +976,205 @@ export async function runReviewSubagent(options: RunReviewSubagentOptions): Prom
       }
     }
   }
+}
+
+export function isInspectorToggleKey(data: string): boolean {
+  return (
+    data === "\x12" || // Ctrl+R
+    data === "\x1b[114;5u" || // Kitty Ctrl+R (modifier 1 + 4)
+    data === "\x1b[114;9u" // Kitty Super+R / Cmd+R (modifier 1 + 8)
+  );
+}
+
+export interface ReviewInspectorEntryLike {
+  targetSummary: string;
+  turns: number;
+  requestedModel?: string;
+  resolvedModel?: string;
+  isRouterModel?: boolean;
+  skillName?: string;
+  activity?: string;
+  outputText?: string;
+}
+
+function stripAnsi(text: string): string {
+  return text.replace(/\x1b\[[0-9;]*m/g, "");
+}
+
+function defaultVisibleWidth(text: string): number {
+  return stripAnsi(text).length;
+}
+
+function ansiAwareTruncate(text: string, maxWidth: number): string {
+  if (maxWidth <= 0) return "";
+  let visibleCount = 0;
+  let result = "";
+  const re = /(\x1b\[[0-9;]*m)|([^\x1b]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    if (match[1]) {
+      result += match[1];
+    } else if (match[2]) {
+      const chars = match[2];
+      for (const ch of chars) {
+        if (visibleCount >= maxWidth) {
+          result += "\x1b[0m";
+          return result;
+        }
+        result += ch;
+        visibleCount++;
+      }
+    }
+  }
+  return result;
+}
+
+export function wrapInspectorText(text: string, maxWidth: number): string[] {
+  const safeWidth = Math.max(1, maxWidth);
+  const sanitized = stripAnsi(text)
+    .replace(/\r\n?/g, "\n")
+    .replace(/\t/g, "  ");
+  const result: string[] = [];
+  for (const line of sanitized.split("\n")) {
+    if (line.length <= safeWidth) {
+      result.push(line);
+      continue;
+    }
+    for (let i = 0; i < line.length; i += safeWidth) {
+      result.push(line.slice(i, i + safeWidth));
+    }
+  }
+  return result;
+}
+
+export interface FormatReviewInspectorLinesOptions {
+  width: number;
+  totalRows: number;
+  entry?: ReviewInspectorEntryLike;
+  scrollOffset: number;
+  theme?: {
+    fg: (color: string, text: string) => string;
+    bold: (text: string) => string;
+  };
+  measureWidth?: (text: string) => number;
+  truncate?: (text: string, maxWidth: number) => string;
+}
+
+export function formatReviewInspectorLines(options: FormatReviewInspectorLinesOptions): {
+  lines: string[];
+  maxScroll: number;
+  effectiveScroll: number;
+} {
+  const width = Math.max(1, options.width);
+  const totalRows = Math.max(6, options.totalRows);
+  const measure = options.measureWidth ?? defaultVisibleWidth;
+  const truncate = options.truncate ?? ansiAwareTruncate;
+
+  const t = options.theme ?? {
+    fg: (_color: string, text: string) => text,
+    bold: (text: string) => text,
+  };
+
+  const innerWidth = Math.max(0, width - 2);
+
+  const padInside = (content: string, targetWidth: number): string => {
+    if (targetWidth <= 0) return "";
+    const vLen = measure(content);
+    if (vLen >= targetWidth) return truncate(content, targetWidth);
+    return content + " ".repeat(targetWidth - vLen);
+  };
+
+  if (!options.entry) {
+    const emptyLines: string[] = [];
+    const headerTitle = " Reviewer Inspector ";
+    const truncHeader = truncate(headerTitle, Math.max(0, width - 4));
+    const topFill = Math.max(0, width - 3 - measure(truncHeader));
+    emptyLines.push(t.fg("toolTitle", t.bold("┌─")) + t.fg("toolTitle", t.bold(truncHeader)) + t.fg("toolTitle", t.bold("─".repeat(topFill) + "┐")));
+
+    const msg = " No active reviews running. ";
+    emptyLines.push(`│${padInside(t.fg("muted", msg), innerWidth)}│`);
+
+    while (emptyLines.length < totalRows - 1) {
+      emptyLines.push(`│${" ".repeat(innerWidth)}│`);
+    }
+
+    const footer = ` [${t.fg("accent", "Esc")} / ${t.fg("accent", "q")} / ${t.fg("accent", "Ctrl+R")}] Close `;
+    const truncFooter = truncate(footer, Math.max(0, width - 4));
+    const bottomFill = Math.max(0, width - 3 - measure(truncFooter));
+    emptyLines.push(t.fg("dim", "└─") + truncFooter + t.fg("dim", "─".repeat(bottomFill) + "┘"));
+
+    return {
+      lines: emptyLines.map((l) => truncate(l, width)),
+      maxScroll: 0,
+      effectiveScroll: 0,
+    };
+  }
+
+  const entry = options.entry;
+  const safeTargetSummary = stripAnsi(entry.targetSummary).replace(/[\r\n\t]+/g, " ").trim();
+  const safeActivity = entry.activity ? stripAnsi(entry.activity).replace(/[\r\n\t]+/g, " ").trim() : undefined;
+  const modelDisplay = formatReviewModelDisplay(
+    entry.requestedModel,
+    entry.resolvedModel,
+    entry.isRouterModel,
+  );
+
+  const lines: string[] = [];
+
+  // 1. Top border
+  const header = ` Reviewer Inspector: ${safeTargetSummary} · turn ${entry.turns} (${modelDisplay}${entry.skillName ? ` · ${entry.skillName}` : ""}) `;
+  const truncHeader = truncate(header, Math.max(0, width - 4));
+  const topFill = Math.max(0, width - 3 - measure(truncHeader));
+  lines.push(t.fg("toolTitle", t.bold("┌─")) + t.fg("toolTitle", t.bold(truncHeader)) + t.fg("toolTitle", t.bold("─".repeat(topFill) + "┐")));
+
+  // 2. Adaptive controls bar
+  let controlsText: string;
+  if (innerWidth >= 78) {
+    controlsText = ` Controls: ${t.fg("accent", "Esc")}/${t.fg("accent", "q")}/${t.fg("accent", "Ctrl+R")} Close  ·  ${t.fg("accent", "↑/↓")}/${t.fg("accent", "j/k")}/${t.fg("accent", "PgUp/PgDn")} Scroll  ·  ${t.fg("error", "c")} Cancel `;
+  } else if (innerWidth >= 50) {
+    controlsText = ` Controls: ${t.fg("accent", "Esc")}/${t.fg("accent", "q")} Close  ·  ${t.fg("accent", "↑/↓")} Scroll  ·  ${t.fg("error", "c")} Cancel `;
+  } else {
+    controlsText = ` ${t.fg("accent", "Esc")} Close  ·  ${t.fg("accent", "↑/↓")} Scroll  ·  ${t.fg("error", "c")} Cancel `;
+  }
+  lines.push(`│${padInside(controlsText, innerWidth)}│`);
+
+  // 3. Divider
+  lines.push(t.fg("dim", "├" + "─".repeat(innerWidth) + "┤"));
+
+  // 4. Activity
+  const actText = safeActivity ? ` Activity: ${safeActivity} ` : " Activity: (running / analyzing code) ";
+  lines.push(`│${padInside(t.fg("muted", actText), innerWidth)}│`);
+
+  // 5. Output header
+  const outTitle = " Live Subagent Output ";
+  const truncOutTitle = truncate(outTitle, Math.max(0, width - 4));
+  const outFill = Math.max(0, width - 3 - measure(truncOutTitle));
+  lines.push(t.fg("dim", "├┄") + truncOutTitle + t.fg("dim", "┄".repeat(outFill) + "┤"));
+
+  // 6. Output lines
+  const outputRaw = entry.outputText || "(waiting for reviewer output...)";
+  const wrappedLines = wrapInspectorText(outputRaw, Math.max(1, innerWidth - 2));
+
+  const overheadRows = 6;
+  const viewHeight = Math.max(1, totalRows - overheadRows);
+  const maxScroll = Math.max(0, wrappedLines.length - viewHeight);
+  const effectiveScroll = Math.max(0, Math.min(Math.max(0, options.scrollOffset), maxScroll));
+
+  for (let i = 0; i < viewHeight; i++) {
+    const rawLine = wrappedLines[effectiveScroll + i] ?? "";
+    const formatted = `  ${rawLine}`;
+    lines.push(`│${padInside(formatted, innerWidth)}│`);
+  }
+
+  // 7. Footer
+  const scrollPct = maxScroll > 0 ? ` [Scroll: ${Math.round((effectiveScroll / maxScroll) * 100)}%] ` : " [Live] ";
+  const truncScrollPct = truncate(scrollPct, Math.max(0, width - 4));
+  const footerFill = Math.max(0, width - 3 - measure(truncScrollPct));
+  lines.push(t.fg("dim", "└─") + truncScrollPct + t.fg("dim", "─".repeat(footerFill) + "┘"));
+
+  return {
+    lines: lines.map((l) => truncate(l, width)),
+    maxScroll,
+    effectiveScroll,
+  };
 }
