@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   ADVISOR_PRIOR_TOOL_LIMIT,
+  ADVISOR_SYSTEM_PROMPT,
   AdvisorSessionState,
   DEFAULT_ADVISOR_CONFIG,
   buildAdvisorCompletions,
@@ -71,6 +72,11 @@ test('summarizeToolInput picks the salient argument per tool', () => {
   assert.equal(summarizeToolInput('grep', { pattern: 'TODO', path: 'src' }), '/TODO/ in src');
   assert.equal(summarizeToolInput('find', { pattern: '**/*.ts' }), '**/*.ts');
   assert.equal(summarizeToolInput('unknown_tool', { foo: 'bar' }), '{"foo":"bar"}');
+  assert.equal(summarizeToolInput('review', { target: 'uncommitted' }), 'uncommitted');
+  assert.equal(summarizeToolInput('review', { target: 'staged', focus: 'security' }), 'staged (focus: security)');
+  assert.equal(summarizeToolInput('review', { steer: 'focus on errors' }), 'steer: focus on errors');
+  assert.match(summarizeToolInput('review', { steer: 'focus on errors' }, 10), /^steer: foc… \[truncated \d+ chars\]$/);
+  assert.match(summarizeToolInput('review', { target: 'staged', focus: 'security' }, 12), /^staged \(focu… \[truncated \d+ chars\]$/);
 });
 
 test('summarizeToolInput truncates long input', () => {
@@ -371,4 +377,76 @@ test('buildAdvisorUsageRecord reports out-of-band advisor spend with the model t
 
   // No usage means nothing to add: a failed call must not invent spend.
   assert.equal(buildAdvisorUsageRecord({ provider: "litellm" }, { provider: "litellm", id: "x" }), undefined);
+});
+
+test('ADVISOR_SYSTEM_PROMPT instructs against complaining about background review', () => {
+  assert.match(ADVISOR_SYSTEM_PROMPT, /review.*subagent/i);
+  assert.match(ADVISOR_SYSTEM_PROMPT, /background/i);
+});
+
+test('AdvisorSessionState skips turns that only trigger or steer background review', () => {
+  const state = new AdvisorSessionState();
+  state.startRun();
+  const turn1 = state.nextTurn();
+  // Single background review call should be skipped even with long assistant text
+  assert.equal(
+    state.shouldReview({
+      turnIndex: turn1,
+      hadToolCalls: true,
+      assistantTextLength: 200,
+      toolUses: [{ name: 'review', summary: 'uncommitted', isError: false, result: 'Review started in the background.' }],
+    }),
+    false,
+  );
+
+  // Turn with mixed tools (e.g. edit + review) should be reviewed
+  const turn2 = state.nextTurn();
+  assert.equal(
+    state.shouldReview({
+      turnIndex: turn2,
+      hadToolCalls: true,
+      assistantTextLength: 200,
+      toolUses: [
+        { name: 'edit', summary: 'src/index.ts', isError: false, result: 'ok' },
+        { name: 'review', summary: 'uncommitted', isError: false, result: 'Review started in the background.' },
+      ],
+    }),
+    true,
+  );
+
+  // Turn with a failed review call should be reviewed
+  const turn3 = state.nextTurn();
+  assert.equal(
+    state.shouldReview({
+      turnIndex: turn3,
+      hadToolCalls: true,
+      assistantTextLength: 200,
+      toolUses: [{ name: 'review', summary: 'uncommitted', isError: true, result: 'Error: invalid target' }],
+    }),
+    true,
+  );
+
+  // Turn with completed inline review findings (e.g. non-interactive / RPC mode) should be reviewed
+  const turn4 = state.nextTurn();
+  assert.equal(
+    state.shouldReview({
+      turnIndex: turn4,
+      hadToolCalls: true,
+      assistantTextLength: 200,
+      toolUses: [{ name: 'review', summary: 'uncommitted', isError: false, result: 'Code review findings: APPROVE with suggestions\n1. src/a.ts: bug' }],
+    }),
+    true,
+  );
+
+  // Turn with undelivered steering (no review was running) should be reviewed
+  const turn5 = state.nextTurn();
+  assert.equal(
+    state.shouldReview({
+      turnIndex: turn5,
+      hadToolCalls: true,
+      assistantTextLength: 200,
+      toolUses: [{ name: "review", summary: "steer: focus on security", isError: false, result: "No review is currently running, so there is nothing to steer." }],
+    }),
+    true,
+  );
 });

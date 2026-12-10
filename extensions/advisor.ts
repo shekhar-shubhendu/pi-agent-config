@@ -243,20 +243,22 @@ export default function (pi: ExtensionAPI) {
     const turnIndex = state.nextTurn();
     const assistantText = event.message.role === "assistant" ? extractText(event.message.content) : "";
     const hadToolCalls = event.toolResults.length > 0;
-    if (!state.shouldReview({ turnIndex, hadToolCalls, assistantTextLength: assistantText.length })) {
+    const toolUses = toolUsesFromTurn(event);
+    if (!state.shouldReview({ turnIndex, hadToolCalls, assistantTextLength: assistantText.length, toolUses })) {
+      state.recordToolUses(toolUses);
       debug(`turn ${event.turnIndex}: skipped (tools=${hadToolCalls}, text=${assistantText.length})`);
       return;
     }
 
     const resolved = resolveAdvisorModel(ctx, config);
     if ("error" in resolved) {
+      state.recordToolUses(toolUses);
       lastError = resolved.error;
       debug(`turn ${event.turnIndex}: model error: ${resolved.error}`);
       refreshStatus();
       return;
     }
 
-    const toolUses = toolUsesFromTurn(event);
     const digest = buildTurnDigest({
       userRequest,
       assistantText,

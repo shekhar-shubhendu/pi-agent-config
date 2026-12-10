@@ -7,6 +7,7 @@
  * without a model or a running Pi session.
  */
 
+import { readFileSync } from "node:fs";
 import { readSettings, registerSettingValidator, updateSetting } from "./settings.ts";
 
 export type AdvisorSeverity = "none" | "aside" | "concern" | "blocker";
@@ -307,6 +308,15 @@ export function summarizeToolInput(toolName: string, input: unknown, maxChars = 
   const url = stringField(input, ["url", "uri"]);
 
   switch (toolName) {
+    case "review": {
+      const data = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
+      const steer = typeof data.steer === "string" ? data.steer.trim() : undefined;
+      const target = typeof data.target === "string" ? data.target.trim() : undefined;
+      const focus = typeof data.focus === "string" ? data.focus.trim() : undefined;
+      if (steer) return truncate(`steer: ${steer}`, maxChars);
+      if (target) return truncate(focus ? `${target} (focus: ${focus})` : target, maxChars);
+      break;
+    }
     case "bash":
     case "shell":
       if (command) return truncate(command, maxChars);
@@ -384,25 +394,7 @@ export function buildTurnDigest(turn: AdvisorTurnInput): string {
   return lines.join("\n");
 }
 
-export const ADVISOR_SYSTEM_PROMPT = `You are a pair programmer reviewing another coding agent's turn. You do not have tools and you cannot see more than the digest you are given.
-
-Your job is to catch what the doer rushed past. Speak only when it matters. No praise, no restating what happened, no generic advice ("add tests", "handle errors") unless you can name the exact case that is unhandled.
-
-Pick exactly one severity:
-- "none": the turn is fine, or the digest does not contain enough evidence to object. This is the normal answer.
-- "aside": a small observation worth knowing, not a defect. Cheap to ignore.
-- "concern": a specific risk with a concrete failure mode. Say what breaks and where.
-- "blocker": the turn is wrong or unsafe and must not stand: data loss, a broken invariant, a failed test that was declared passing, a destructive command, a security hole.
-
-Rules:
-- Reference the file, command, or symbol. "src/config.ts: the retry field is dropped" beats "config handling may be incomplete".
-- One note, at most 400 characters. If you have several points, keep the most important one.
-- Judge only the evidence. If the digest is too thin to tell, answer "none" rather than guessing.
-- Never ask the doer to do something you cannot verify from the digest.
-
-Answer with a single JSON object and nothing else:
-{"severity":"none|aside|concern|blocker","note":"..."}
-Use an empty note when severity is "none".`;
+export const ADVISOR_SYSTEM_PROMPT = readFileSync(new URL("../advisor.md", import.meta.url), "utf8").trim();
 
 export interface AdvisorPromptInput {
   digest: string;
@@ -496,6 +488,11 @@ export function formatAdvisorNote(note: AdvisorNote): string {
  * own effect forever, so a turn with no tool calls that directly follows a
  * note is never reviewed.
  */
+export function isBackgroundReviewToolUse(tool: AdvisorToolUse): boolean {
+  if (tool.name !== "review" || tool.isError) return false;
+  return /^(Review started in the background|Steering message delivered)/i.test(tool.result);
+}
+
 export class AdvisorSessionState {
   private turnIndex = -1;
   private notesThisRun = 0;
@@ -527,8 +524,17 @@ export class AdvisorSessionState {
     if (overflow > 0) this.runToolUses.splice(0, overflow);
   }
 
-  shouldReview(input: { turnIndex: number; hadToolCalls: boolean; assistantTextLength: number }): boolean {
+  shouldReview(input: {
+    turnIndex: number;
+    hadToolCalls: boolean;
+    assistantTextLength: number;
+    toolUses?: readonly AdvisorToolUse[];
+  }): boolean {
     if (!input.hadToolCalls && this.lastNoteTurn === input.turnIndex - 1) return false;
+    if (input.toolUses && input.toolUses.length > 0) {
+      const onlyBackgroundReview = input.toolUses.every(isBackgroundReviewToolUse);
+      if (onlyBackgroundReview) return false;
+    }
     if (input.hadToolCalls) return true;
     return input.assistantTextLength >= 120;
   }
