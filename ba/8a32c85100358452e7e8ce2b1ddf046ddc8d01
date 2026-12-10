@@ -1,0 +1,20 @@
+extensions/advisor.md
+  h_38b5217a543620 1-20
+extensions/advisor.ts
+  h_38b5217a543620 246-248,255
+extensions/lib/advisor.ts
+  h_38b5217a543620 10,311-319,397,491-495,527-532,534-537
+tests/advisor.test.ts
+  h_38b5217a543620 8,75-79,381-452
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "ba8a32c85100358452e7e8ce2b1ddf046ddc8d01",
+  "prompts": {},
+  "humans": {
+    "h_38b5217a543620": {
+      "author": "shekhar-shubhendu <9253059+shekhar-shubhendu@users.noreply.github.com>"
+    }
+  }
+}
