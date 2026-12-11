@@ -176,6 +176,7 @@ export function formatAdvisorStatusPill(
   enabled: boolean,
   modelLabel: string,
   hasError = false,
+  isRunning = false,
 ): string {
   const t = resolveTheme(theme);
   if (!enabled) {
@@ -183,6 +184,13 @@ export function formatAdvisorStatusPill(
       t,
       "toolPendingBg",
       `${t.fg("dim", "○")} ${t.fg("dim", "Advisor")} ${t.fg("dim", "off")}`,
+    );
+  }
+  if (isRunning) {
+    return formatStatusPill(
+      t,
+      "customMessageBg",
+      `${t.fg("accent", "◉")} ${t.fg("muted", "Advisor")} ${t.fg("accent", modelLabel)} ${t.fg("dim", "…")}`,
     );
   }
   const warning = hasError ? ` ${t.fg("warning", "⚠")}` : "";
