@@ -25,6 +25,7 @@
  */
 import { spawn } from "node:child_process";
 import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { withoutGeneratedFields } from "./lib/gitleaks-payload.ts";
 import { formatToggleStatus } from "./lib/status-ui.ts";
 import {
   parseToggle,
@@ -287,7 +288,6 @@ type BlockedSource =
   | "assistant message"
   | "outgoing context"
   | "tool call"
-  | "provider request"
   | "agent start"
   | "compaction";
 
@@ -300,12 +300,6 @@ function blockedMessage(source: BlockedSource) {
     role: "user" as const,
     content: [{ type: "text" as const, text: blockedText(source) }],
     timestamp: Date.now(),
-  };
-}
-
-function safeProviderPayload(source: BlockedSource) {
-  return {
-    messages: [{ role: "user", content: [{ type: "text", text: blockedText(source) }] }],
   };
 }
 
@@ -597,11 +591,14 @@ export default function (pi: ExtensionAPI) {
   });
 
   // 7. Provider request: final egress gate after Pi has assembled the actual
-  //    provider payload.
+  //    provider payload. A blocked request is aborted so that nothing is sent;
+  //    returning a replacement payload would still go out, and without the
+  //    provider's required fields (e.g. `model`) it only yields a confusing
+  //    provider error.
   pi.on("before_provider_request", async (event, ctx) => {
     if (!enabled) return undefined;
 
-    const text = extractTextFromValue(event.payload);
+    const text = extractTextFromValue(withoutGeneratedFields(event.payload));
     if (!text.trim()) return undefined;
 
     let findings: GitleaksFinding[];
@@ -610,13 +607,15 @@ export default function (pi: ExtensionAPI) {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       notify(ctx, `Blocked provider request because the gitleaks scan could not be completed: ${message}`, "error");
-      return safeProviderPayload("provider request");
+      ctx.abort();
+      return undefined;
     }
 
     if (findings.length === 0) return undefined;
 
     notify(ctx, `Blocked provider request: ${summarizeFindings(findings)}`, "warning");
-    return safeProviderPayload("provider request");
+    ctx.abort();
+    return undefined;
   });
 
   // 8. Before compaction: cancel summarization if the entries being compacted
