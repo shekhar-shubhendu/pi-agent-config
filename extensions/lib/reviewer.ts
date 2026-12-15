@@ -9,6 +9,7 @@ export {
   type ModelCandidate,
   type ResolveModelResult,
 } from "./model-list.ts";
+import type { ModelCandidate } from "./model-list.ts";
 import { mutateSettings, readSettings, registerSettingValidator } from "./settings.ts";
 
 export const REVIEWER_SUBAGENT_ENV = "PI_REVIEWER_SUBAGENT";
@@ -25,6 +26,7 @@ export interface SkillSummary {
 export type ReviewCommandAction =
   | { type: "interactive" }
   | { type: "status" }
+  | { type: "toggle"; enabled: boolean }
   | { type: "help" }
   | { type: "model-interactive" }
   | { type: "model-clear" }
@@ -151,63 +153,57 @@ export interface ReviewSteerHandle {
   steer(text: string): boolean;
 }
 
-export function loadPersistedReviewerModel(settingsFilePath: string): string | undefined {
-  const value = readSettings(settingsFilePath).reviewer;
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    return trimmed || undefined;
-  }
+function normalizeReviewerSetting(value: unknown): Record<string, unknown> {
+  if (typeof value === "string" && value.trim()) return { model: value.trim() };
   if (value && typeof value === "object" && !Array.isArray(value)) {
-    const model = (value as { model?: unknown }).model;
-    if (typeof model === "string") {
-      const trimmed = model.trim();
-      return trimmed || undefined;
-    }
+    return { ...(value as Record<string, unknown>) };
   }
-  return undefined;
+  return {};
 }
 
-/**
- * A malformed `reviewer` value falls back to the session model instead of
- * stopping Pi; the extension reports it once per session via `settingWarnings`.
- */
+export function loadReviewerConfig(settingsFilePath: string): { enabled: boolean; model: string | undefined } {
+  const { enabled, model } = normalizeReviewerSetting(readSettings(settingsFilePath).reviewer);
+  return {
+    enabled: enabled !== false,
+    model: typeof model === "string" ? model.trim() || undefined : undefined,
+  };
+}
+
+export function loadPersistedReviewerModel(settingsFilePath: string): string | undefined {
+  return loadReviewerConfig(settingsFilePath).model;
+}
+
+/** Report malformed reviewer settings without preventing Pi from starting. */
 registerSettingValidator("reviewer", (value) => {
   if (typeof value === "string") return value.trim() ? undefined : 'must be a "provider/model" string';
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return 'must be a "provider/model" string or an object such as { "model": "provider/model" }';
+    return 'must be a "provider/model" string or a settings object';
   }
-  const model = (value as Record<string, unknown>).model;
+  const { enabled, model } = value as Record<string, unknown>;
+  if (enabled !== undefined && typeof enabled !== "boolean") return '"enabled" must be a boolean';
   if (model !== undefined && (typeof model !== "string" || !model.trim())) {
     return '"model" must be a "provider/model" string';
   }
   return undefined;
 });
 
-/**
- * Persist (or clear, with `undefined`) the reviewer model under `reviewer`.
- * Throws on failure so the command handler can show the error; the write itself
- * is atomic and serialized against other Pi sessions by the settings store.
- */
-export function savePersistedReviewerModel(settingsFilePath: string, model: string | undefined): void {
-  const trimmed = model?.trim();
+/** Update only the requested field, atomically preserving concurrent settings changes. */
+function saveReviewerSetting(settingsFilePath: string, key: "model" | "enabled", value: string | boolean | undefined): void {
   const result = mutateSettings((current) => {
-    const existing =
-      current.reviewer && typeof current.reviewer === "object" && !Array.isArray(current.reviewer)
-        ? { ...(current.reviewer as Record<string, unknown>) }
-        : {};
-
-    if (trimmed) {
-      existing.model = trimmed;
-      return { reviewer: existing };
-    }
-    if (current.reviewer && typeof current.reviewer === "object" && !Array.isArray(current.reviewer)) {
-      delete existing.model;
-      return { reviewer: Object.keys(existing).length === 0 ? undefined : existing };
-    }
-    return { reviewer: undefined };
+    const existing = normalizeReviewerSetting(current.reviewer);
+    if (value === undefined) delete existing[key];
+    else existing[key] = value;
+    return { reviewer: Object.keys(existing).length === 0 ? undefined : existing };
   }, { path: settingsFilePath });
-
   if (!result.ok) throw new Error(result.error);
+}
+
+export function savePersistedReviewerModel(settingsFilePath: string, model: string | undefined): void {
+  saveReviewerSetting(settingsFilePath, "model", model?.trim() || undefined);
+}
+
+export function saveReviewerEnabled(settingsFilePath: string, enabled: boolean): void {
+  saveReviewerSetting(settingsFilePath, "enabled", enabled);
 }
 
 export function shortModelLabel(modelSpec: string | undefined): string {
@@ -358,6 +354,47 @@ export function formatSkillBlock(skill: SkillSummary): string | undefined {
   }
 }
 
+const COMMAND_COMPLETIONS = [
+  { value: "staged", label: "staged", description: "Review staged git changes" },
+  { value: "unstaged", label: "unstaged", description: "Review unstaged working tree changes" },
+  { value: "uncommitted", label: "uncommitted", description: "Review all uncommitted changes" },
+  { value: "diff", label: "diff", description: "Review all uncommitted changes" },
+  { value: "pr", label: "pr", description: "Review a pull request (current branch or PR #/URL)" },
+  { value: "branch", label: "branch", description: "Review current branch diff against base branch" },
+  { value: "commit", label: "commit", description: "Review a commit or commit range" },
+  { value: "on", label: "on", description: "Enable new reviews" },
+  { value: "off", label: "off", description: "Disable new reviews" },
+  { value: "model", label: "model", description: "Configure or view the reviewer model" },
+  { value: "view", label: "view", description: "Open review inspector overlay (Ctrl+R / Cmd+R)" },
+  { value: "cancel", label: "cancel", description: "Cancel active background review(s)" },
+  { value: "status", label: "status", description: "Show reviewer state, model, and active review skill" },
+  { value: "help", label: "help", description: "Show /review usage" },
+] as const;
+
+export function buildReviewCompletions(prefix: string, getModels: () => readonly ModelCandidate[]) {
+  const trimmedStart = prefix.trimStart();
+  const firstSpace = trimmedStart.search(/\s/);
+  const command = (firstSpace < 0 ? trimmedStart : trimmedStart.slice(0, firstSpace)).toLowerCase();
+  if (command === "model") {
+    const rest = firstSpace < 0 ? "" : trimmedStart.slice(firstSpace).trimStart().toLowerCase();
+    const items: Array<{ value: string; label: string; description?: string }> = [];
+    if ("clear".startsWith(rest)) {
+      items.push({ value: "model clear", label: "clear", description: "Use the active session model" });
+    }
+    for (const { provider, id } of getModels()) {
+      const full = `${provider}/${id}`;
+      if (full.toLowerCase().startsWith(rest) || id.toLowerCase().startsWith(rest)) {
+        items.push({ value: `model ${full}`, label: full });
+        if (items.length >= 30) break;
+      }
+    }
+    return items.length > 0 ? items : null;
+  }
+  if (firstSpace >= 0) return null;
+  const matches = COMMAND_COMPLETIONS.filter((item) => item.value.startsWith(command));
+  return matches.length > 0 ? matches.map((item) => ({ ...item })) : null;
+}
+
 export function parseReviewCommand(rawArgs: string): ReviewCommandAction {
   const trimmed = rawArgs.trim();
   if (!trimmed) return { type: "interactive" };
@@ -366,6 +403,9 @@ export function parseReviewCommand(rawArgs: string): ReviewCommandAction {
   const first = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase();
   const rest = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx).trim();
 
+  if ((first === "on" || first === "off") && !rest) {
+    return { type: "toggle", enabled: first === "on" };
+  }
   if (first === "status" && !rest) {
     return { type: "status" };
   }

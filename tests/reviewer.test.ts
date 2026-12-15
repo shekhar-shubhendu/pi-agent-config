@@ -11,6 +11,7 @@ import {
   type StatusTheme,
 } from "../extensions/lib/status-ui.ts";
 import {
+  buildReviewCompletions,
   buildReviewPrompt,
   extractForwardedExtensionArgs,
   findCodeReviewSkill,
@@ -24,11 +25,13 @@ import {
   formatReviewModelDisplay,
   formatReviewWidgetTail,
   loadPersistedReviewerModel,
+  loadReviewerConfig,
   parseReviewCommand,
   resolveReviewerModelSpec,
   REVIEWER_SUBAGENT_ENV,
   runReviewSubagent,
   savePersistedReviewerModel,
+  saveReviewerEnabled,
   stripFrontmatter,
   type SkillSummary,
 } from "../extensions/lib/reviewer.ts";
@@ -59,6 +62,42 @@ test("persists and clears reviewer model in settings.json without clobbering oth
   // Tolerates hand-edited string value.
   await writeFile(file, JSON.stringify({ reviewer: "openai/o3" }));
   assert.equal(loadPersistedReviewerModel(file), "openai/o3");
+});
+
+test("persists reviewer enabled separately from the model while preserving legacy settings", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-reviewer-toggle-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "settings.json");
+  assert.deepEqual(loadReviewerConfig(file), { enabled: true, model: undefined });
+
+  await writeFile(file, JSON.stringify({ reviewer: "openai/o3", freehand: true }));
+  saveReviewerEnabled(file, false);
+  assert.deepEqual(loadReviewerConfig(file), { enabled: false, model: "openai/o3" });
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")), {
+    reviewer: { enabled: false, model: "openai/o3" }, freehand: true,
+  });
+
+  savePersistedReviewerModel(file, "anthropic/claude-opus-4-6");
+  assert.deepEqual(loadReviewerConfig(file), { enabled: false, model: "anthropic/claude-opus-4-6" });
+  savePersistedReviewerModel(file, undefined);
+  assert.deepEqual(loadReviewerConfig(file), { enabled: false, model: undefined });
+  saveReviewerEnabled(file, true);
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")), { reviewer: { enabled: true }, freehand: true });
+
+  await writeFile(file, "{");
+  assert.throws(() => saveReviewerEnabled(file, false));
+  assert.equal(await readFile(file, "utf8"), "{");
+});
+
+test("completes reviewer toggles and model arguments like Advisor", () => {
+  const models = () => [{ provider: "openai", id: "o3" }, { provider: "anthropic", id: "opus" }];
+  const values = (prefix: string) => buildReviewCompletions(prefix, models)?.map((item) => item.value);
+  assert.deepEqual(values("o"), ["on", "off"]);
+  assert.deepEqual(values("mod"), ["model"]);
+  assert.deepEqual(values("model"), ["model clear", "model openai/o3", "model anthropic/opus"]);
+  assert.deepEqual(values("model "), values("model"));
+  assert.deepEqual(values(" Model O3"), ["model openai/o3"]);
+  assert.equal(values("staged notes"), undefined);
 });
 
 test("resolves reviewer model specs across provider/id, bare id, ambiguity, and auth status", () => {
@@ -123,6 +162,9 @@ test("parses /review command actions without misinterpreting filenames starting 
   assert.deepEqual(parseReviewCommand(""), { type: "interactive" });
   assert.deepEqual(parseReviewCommand("   "), { type: "interactive" });
   assert.deepEqual(parseReviewCommand("status"), { type: "status" });
+  assert.deepEqual(parseReviewCommand("on"), { type: "toggle", enabled: true });
+  assert.deepEqual(parseReviewCommand(" OFF "), { type: "toggle", enabled: false });
+  assert.deepEqual(parseReviewCommand("off src/index.ts"), { type: "review", target: "off src/index.ts" });
   assert.deepEqual(parseReviewCommand("help"), { type: "help" });
   assert.deepEqual(parseReviewCommand("view"), { type: "view" });
   assert.deepEqual(parseReviewCommand("inspect"), { type: "view" });

@@ -32,7 +32,7 @@ function sendSse(res: import("node:http").ServerResponse, chunks: unknown[]) {
 }
 
 test(
-  "reviewer extension persists model, runs subagent on configured model for /review and model tool calls, and uses code-review skill when present",
+  "reviewer persists toggle and model across sessions, gates command and tool launches, and uses the configured code-review skill",
   { timeout: 60000 },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "pi-reviewer-e2e-"));
@@ -55,7 +55,6 @@ test(
     );
 
     const captured: CapturedRequest[] = [];
-    let mainToolCallIssued = false;
 
     const server = createServer(async (req, res) => {
       if (req.method !== "POST") {
@@ -87,10 +86,9 @@ test(
         return;
       }
 
-      // Main model: on the first prompt asking to review its work, call the `review` tool.
+      // Main model: call the `review` tool when asked to review its work.
       const lastMsg = body.messages[body.messages.length - 1];
-      if (!mainToolCallIssued && lastMsg?.role === "user" && messageText(lastMsg.content).includes("call-review-tool")) {
-        mainToolCallIssued = true;
+      if (lastMsg?.role === "user" && messageText(lastMsg.content).includes("call-review-tool")) {
         sendSse(res, [
           {
             id: "main-tc-1",
@@ -314,20 +312,50 @@ test(
     const toolMsg = toolReviewMsgEvent.message as { content?: string };
     assert.match(toolMsg.content ?? "", /VERDICT: Approve/);
 
+    const isNotify = (event: Record<string, unknown>, prefix: string) =>
+      event.method === "notify" && String(event.message ?? "").startsWith(prefix);
+    const offNotice = s1.waitForNew((e) => isNotify(e, "Reviewer off."));
+    s1.send({ type: "prompt", message: "/review off" });
+    await offNotice;
+    assert.deepEqual(JSON.parse(await readFile(join(dir, "settings.json"), "utf8")).reviewer, {
+      model: `${provider}/reviewer-model`, enabled: false,
+    });
     s1.child.kill();
 
-    // Session 2: verifies reviewer model persisted across sessions & /review model clear works
+    // Session 2 starts disabled and blocks launches from both the command and tool.
     const s2 = startSession();
     t.after(() => s2.child.kill());
-    await s2.waitFor((e) => e.method === "setStatus" && stripAnsi(String(e.statusText ?? "")).trim() === "◎ Reviewer reviewer-model");
+    await s2.waitFor((e) => e.method === "setStatus" && stripAnsi(String(e.statusText ?? "")).trim() === "○ Reviewer off");
+    const disabledStatus = s2.waitForNew((e) => isNotify(e, "Reviewer: off\n"));
+    s2.send({ type: "prompt", message: "/review status" });
+    assert.match(String((await disabledStatus).message), /Reviewer model:.*reviewer-model/);
+    const blockedCommand = s2.waitForNew((e) => isNotify(e, "Reviewer is off."));
+    s2.send({ type: "prompt", message: "/review staged" });
+    await blockedCommand;
+    const blockedTool = s2.waitForNew((e) => e.type === "tool_execution_end" && e.toolName === "review");
+    const endOfTurn = s2.waitForNew((e) => e.type === "agent_end");
+    s2.send({ type: "prompt", message: "Please call-review-tool while Reviewer is off." });
+    const toolResult = await blockedTool;
+    assert.equal(toolResult.isError, true);
+    assert.match(messageText((toolResult.result as { content?: unknown })?.content), /Reviewer is off/);
+    await endOfTurn;
+    assert.equal(captured.filter((r) => r.model === "reviewer-model").length, 2);
+
+    const onNotice = s2.waitForNew((e) => isNotify(e, "Reviewer on."));
+    s2.send({ type: "prompt", message: "/review on" });
+    await onNotice;
+    const reenabledReview = s2.waitForNew(
+      (e) => e.type === "message_end" && (e.message as { customType?: string })?.customType === "reviewer-result",
+    );
+    s2.send({ type: "prompt", message: "/review staged" });
+    await reenabledReview;
+    assert.equal(captured.filter((r) => r.model === "reviewer-model").length, 3);
 
     const statusAfterClear = s2.waitForNew((e) => e.method === "setStatus" && stripAnsi(String(e.statusText ?? "")).trim() === "◎ Reviewer session");
     s2.send({ type: "prompt", message: "/review model clear" });
     await statusAfterClear;
-
     const clearedSettings = JSON.parse(await readFile(join(dir, "settings.json"), "utf8")) as Record<string, unknown>;
-    assert.equal("reviewer" in clearedSettings, false);
-
+    assert.deepEqual(clearedSettings.reviewer, { enabled: true });
     s2.child.kill();
   },
 );

@@ -12,8 +12,8 @@
  * the reviewer subagent automatically loads and follows that skill instead of
  * the built-in fallback prompt (`extensions/reviewer.md`).
  *
- * The configured reviewer model is persisted across sessions in
- * `~/.pi/agent/settings.json` under `"reviewer": { "model": "<provider>/<id>" }`.
+ * The enabled state and configured model persist across sessions as
+ * `reviewer.enabled` and `reviewer.model` in `~/.pi/agent/settings.json`.
  */
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -32,6 +32,7 @@ import {
 import { Box, Container, Markdown, Spacer, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
+  buildReviewCompletions,
   buildReviewFailureText,
   extractForwardedExtensionArgs,
   findCodeReviewSkill,
@@ -42,12 +43,13 @@ import {
   formatReviewUsage,
   formatReviewWidgetTail,
   getLatestToolCallSummary,
-  loadPersistedReviewerModel,
+  loadReviewerConfig,
   parseReviewCommand,
   resolveReviewerModelSpec,
   REVIEWER_SUBAGENT_ENV,
   runReviewSubagent,
   savePersistedReviewerModel,
+  saveReviewerEnabled,
   shortModelLabel,
   type ActiveReviewStatusInfo,
   type ReviewMessage,
@@ -56,9 +58,10 @@ import {
   type SkillSummary,
 } from "./lib/reviewer.ts";
 import { selectModel, type ModelPick } from "./lib/model-picker.ts";
-import { formatReviewerStatusPill } from "./lib/status-ui.ts";
+import { formatReviewerStatusPill, formatToggleStatus } from "./lib/status-ui.ts";
 import { defaultSettingsPath, settingWarnings, watchSettings } from "./lib/settings.ts";
 
+const REVIEWER_DISABLED = "Reviewer is off. Use /review on to enable new reviews.";
 const REVIEW_MESSAGE_TYPE = "reviewer-result";
 const REVIEW_WIDGET_EXPAND_LINES = 12;
 const REVIEW_WIDGET_LINE_MAX_WIDTH = 120;
@@ -84,21 +87,6 @@ const INTERACTIVE_TARGET_PRESETS = [
   { label: "commit — Latest commit (HEAD)", target: "commit HEAD" },
   { label: "pr — Current branch pull request", target: "pr" },
   { label: "Custom target…", target: "__custom__" },
-] as const;
-
-const COMMAND_COMPLETIONS = [
-  { value: "staged", label: "staged", description: "Review staged git changes" },
-  { value: "unstaged", label: "unstaged", description: "Review unstaged working tree changes" },
-  { value: "uncommitted", label: "uncommitted", description: "Review all uncommitted changes" },
-  { value: "diff", label: "diff", description: "Review all uncommitted changes" },
-  { value: "pr", label: "pr", description: "Review a pull request (current branch or PR #/URL)" },
-  { value: "branch", label: "branch", description: "Review current branch diff against base branch" },
-  { value: "commit", label: "commit", description: "Review a commit or commit range" },
-  { value: "model", label: "model", description: "Configure or view the reviewer model" },
-  { value: "view", label: "view", description: "Open review inspector overlay (Ctrl+R / Cmd+R)" },
-  { value: "cancel", label: "cancel", description: "Cancel active background review(s)" },
-  { value: "status", label: "status", description: "Show reviewer model and active review skill" },
-  { value: "help", label: "help", description: "Show /review usage" },
 ] as const;
 
 interface ReviewDetails {
@@ -178,11 +166,12 @@ function renderHelpText(): string {
     "  /review branch [base] [notes]  Review current branch diff vs base",
     "  /review commit [ref] [notes]   Review a commit or range (default: HEAD)",
     "  /review <anything>             Free-form review target / instructions",
+    "  /review on | off              Enable or disable new reviews (persisted)",
     "  /review model [provider/id]    Pick or set the reviewer model (persisted)",
     "  /review model clear            Reset to use the active session model",
     "  /review view                   Open review inspector overlay (Ctrl+R / Cmd+R)",
     "  /review cancel                 Cancel active background review(s)",
-    "  /review status                 Show configured model and review skill",
+    "  /review status                 Show on/off state, model, and review skill",
   ].join("\n");
 }
 
@@ -217,7 +206,10 @@ export default function (pi: ExtensionAPI) {
 
   const initialCwd = process.cwd();
   const forwardedArgs = extractForwardedExtensionArgs(process.argv, initialCwd);
-  let configuredModel = loadPersistedReviewerModel(defaultSettingsPath());
+  let { enabled, model: configuredModel } = loadReviewerConfig(defaultSettingsPath());
+  function reloadReviewerConfig() {
+    ({ enabled, model: configuredModel } = loadReviewerConfig(defaultSettingsPath()));
+  }
   let unwatchSettings: (() => void) | undefined;
   let unwatchTerminalInput: (() => void) | undefined;
   let latestModelRegistry: ModelRegistry | undefined;
@@ -450,7 +442,9 @@ export default function (pi: ExtensionAPI) {
     }));
     targetCtx.ui.setStatus(
       "reviewer",
-      formatReviewerStatusPill(targetCtx.ui.theme, configuredModel, activeReviewEntries.size, activeInfo),
+      !enabled && activeReviewEntries.size === 0
+        ? formatToggleStatus(targetCtx.ui.theme, "Reviewer", false)
+        : formatReviewerStatusPill(targetCtx.ui.theme, configuredModel, activeReviewEntries.size, activeInfo),
     );
   }
 
@@ -662,7 +656,7 @@ export default function (pi: ExtensionAPI) {
       sessionGeneration += 1;
       abortAllActiveReviews(false);
     }
-    configuredModel = loadPersistedReviewerModel(defaultSettingsPath());
+    reloadReviewerConfig();
     latestModelRegistry = ctx.modelRegistry;
     updateStatus(ctx);
     updateWidget(ctx);
@@ -685,11 +679,11 @@ export default function (pi: ExtensionAPI) {
     for (const warning of settingWarnings(["reviewer"])) {
       if (ctx.hasUI) ctx.ui.notify(warning, "warning");
     }
-    // Follow `/review model` changes made from another Pi window.
+    // Follow toggle and model changes made from another Pi window.
     unwatchSettings?.();
     unwatchSettings = watchSettings(({ keys }) => {
       if (!keys.includes("reviewer")) return;
-      configuredModel = loadPersistedReviewerModel(defaultSettingsPath());
+      reloadReviewerConfig();
       updateStatus(ctx);
     });
   });
@@ -774,41 +768,13 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("review", {
-    description: "Launch a code reviewer subagent or configure the reviewer model",
-    getArgumentCompletions: (prefix) => {
-      const trimmedStart = prefix.trimStart();
-      const firstSpace = trimmedStart.search(/\s/);
-
-      if (firstSpace === -1) {
-        const lower = trimmedStart.toLowerCase();
-        const matches = COMMAND_COMPLETIONS.filter((item) => item.value.startsWith(lower));
-        return matches.length > 0 ? matches.map((item) => ({ ...item })) : null;
-      }
-
-      const cmd = trimmedStart.slice(0, firstSpace).toLowerCase();
-      const rest = trimmedStart.slice(firstSpace).trimStart();
-      if (cmd === "model") {
-        const lowerRest = rest.toLowerCase();
-        const items: Array<{ value: string; label: string; description?: string }> = [];
-        if ("clear".startsWith(lowerRest)) {
-          items.push({ value: "model clear", label: "clear", description: "Use the active session model" });
-        }
-        const registry = latestModelRegistry;
-        if (registry) {
-          const available = registry.getAvailable();
-          const pool = available.length > 0 ? available : registry.getAll();
-          for (const m of pool) {
-            const full = `${m.provider}/${m.id}`;
-            if (full.toLowerCase().startsWith(lowerRest) || m.id.toLowerCase().startsWith(lowerRest)) {
-              items.push({ value: `model ${full}`, label: full });
-            }
-          }
-        }
-        return items.length > 0 ? items.slice(0, 30) : null;
-      }
-
-      return null;
-    },
+    description: "Launch a review or configure Reviewer: on|off, model, status",
+    getArgumentCompletions: (prefix) => buildReviewCompletions(prefix, () => {
+      const registry = latestModelRegistry;
+      if (!registry) return [];
+      const available = registry.getAvailable();
+      return available.length > 0 ? available : registry.getAll();
+    }),
 
     handler: async (args, ctx) => {
       latestModelRegistry = ctx.modelRegistry;
@@ -835,8 +801,21 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
+      if (action.type === "toggle") {
+        try {
+          saveReviewerEnabled(defaultSettingsPath(), action.enabled);
+        } catch (error) {
+          ctx.ui.notify(`Failed to update Reviewer: ${error instanceof Error ? error.message : String(error)}`, "error");
+          return;
+        }
+        enabled = action.enabled;
+        updateStatus(ctx);
+        ctx.ui.notify(`Reviewer ${enabled ? "on" : "off"}.`, "info");
+        return;
+      }
+
       if (action.type === "status") {
-        const { model, inheritsSessionModel } = resolveEffectiveModel(ctx);
+        const { model } = resolveEffectiveModel(ctx);
         const skill = currentReviewSkill(skills);
         const modelInfo = configuredModel
           ? `${configuredModel} (persisted in settings.json)`
@@ -844,12 +823,14 @@ export default function (pi: ExtensionAPI) {
             ? `${model} (inheriting active session model)`
             : "(no model configured)";
         const skillInfo = skill ? `${skill.name} (${skill.filePath})` : "none (using extensions/reviewer.md)";
-        ctx.ui.notify(`Reviewer model: ${modelInfo}\nReview skill: ${skillInfo}`, "info");
+        ctx.ui.notify(
+          `Reviewer: ${enabled ? "on" : "off"}\nReviewer model: ${modelInfo}\nReview skill: ${skillInfo}`,
+          "info",
+        );
         return;
       }
 
       if (action.type === "model-clear") {
-        configuredModel = undefined;
         try {
           savePersistedReviewerModel(defaultSettingsPath(), undefined);
         } catch (error) {
@@ -859,13 +840,13 @@ export default function (pi: ExtensionAPI) {
           );
           return;
         }
+        configuredModel = undefined;
         updateStatus(ctx);
         ctx.ui.notify("Reviewer model cleared. Reviews will use the active session model.", "info");
         return;
       }
 
       const applyModelSelection = (spec: string | undefined, authConfigured: boolean) => {
-        configuredModel = spec;
         try {
           savePersistedReviewerModel(defaultSettingsPath(), spec);
         } catch (error) {
@@ -875,6 +856,7 @@ export default function (pi: ExtensionAPI) {
           );
           return;
         }
+        configuredModel = spec;
         updateStatus(ctx);
         if (!spec) {
           ctx.ui.notify("Reviewer model reset to active session model.", "info");
@@ -921,6 +903,10 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
+      if (!enabled) {
+        ctx.ui.notify(REVIEWER_DISABLED, "warning");
+        return;
+      }
       let target: string;
       if (action.type === "interactive") {
         if (!ctx.hasUI) {
@@ -948,6 +934,11 @@ export default function (pi: ExtensionAPI) {
         target = action.target;
       }
 
+      // The settings watcher can run while the interactive picker is open.
+      if (!enabled) {
+        ctx.ui.notify(REVIEWER_DISABLED, "warning");
+        return;
+      }
       const launchGeneration = sessionGeneration;
       const reviewTask = (async () => {
         let result: ReviewRunResult;
@@ -1055,6 +1046,12 @@ export default function (pi: ExtensionAPI) {
         };
       }
 
+      if (!enabled) {
+        return {
+          content: [{ type: "text", text: REVIEWER_DISABLED }],
+          details: { isError: true },
+        };
+      }
       const effectiveCwd = resolve(ctx.cwd, params.cwd ?? ".");
       const requestedTarget = params.target;
 

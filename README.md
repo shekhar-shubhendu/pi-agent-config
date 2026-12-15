@@ -199,7 +199,8 @@ Adds a `/review` slash command and a model-callable `review` tool that launch an
 
 It:
 
-- lets you configure and persist the reviewer model across sessions in `~/.pi/agent/settings.json` under `"reviewer": { "model": "<provider>/<id>" }` (defaults to the active session model when unset)
+- is **on by default**; `/review off` blocks new reviews from both the slash command and the agent tool, and `/review on` re-enables them. This persists across sessions without stopping reviews already in progress.
+- persists the reviewer toggle and model as `reviewer.enabled` and `reviewer.model` in `~/.pi/agent/settings.json` (reviews use the active session model when `reviewer.model` is unset)
 - launches a separate `pi` subagent process (`--mode json -p --no-session --tools read,grep,find,ls,bash`) with an isolated context window
 - automatically detects and follows any installed code-review skill (such as `code-review`) loaded in the session; falls back to `extensions/reviewer.md` only when no code-review skill is present
 - exposes a `review` tool so the active model can request an independent review of its own work; in interactive sessions the tool returns immediately and posts the findings as a message that starts the next turn, so a slow review never blocks the session
@@ -217,10 +218,11 @@ Usage from a Pi session:
 /review branch [base] [notes]  # current branch diff against base branch
 /review commit [ref] [notes]   # specific commit or range (default: HEAD)
 /review <anything>             # free-form review target / instructions
+/review on | off               # enable or disable new reviews (persisted)
 /review model [query|id]       # open searchable model picker (or set directly)
 /review model clear            # reset to active session model
 /review cancel                 # cancel active background review(s)
-/review status                 # show configured model and active review skill
+/review status                 # show on/off state, model, and active review skill
 ```
 
 When invoked via `/review` in interactive sessions, the reviewer runs in the background so you can continue chatting while it works (use `/review cancel` to stop it). When it finishes, the review output is posted into the session transcript (without triggering an extra turn) so you can inspect it immediately or ask the main agent to fix findings.
@@ -420,11 +422,11 @@ pi
 
 - `gitleaks-guard.ts` needs the `gitleaks` binary unless `GITLEAKS_PATH` points to one.
 - `litellm.ts` writes its gateway config to `~/.pi/agent/litellm.json` and its model cache to `~/.pi/agent/litellm-models.json`. Override the latter with `modelsFile` in the config or `LITELLM_MODELS_FILE`.
-- Persistence across sessions for FreeHand mode (`freehand`), Gitleaks guard (`gitleaks`), LiteLLM model selection (`litellm.model`, `defaultProvider`, `defaultModel`), reviewer model selection (`reviewer.model`), and the advisor config (`advisor`) is stored in Pi's global `~/.pi/agent/settings.json`.
+- Persistence across sessions for FreeHand mode (`freehand`), Gitleaks guard (`gitleaks`), LiteLLM model selection (`litellm.model`, `defaultProvider`, `defaultModel`), reviewer settings (`reviewer.enabled`, `reviewer.model`), and the advisor config (`advisor`) is stored in Pi's global `~/.pi/agent/settings.json`.
 - Every extension reads and writes that file through `extensions/lib/settings.ts`, which:
   - only touches its own top-level key, so one extension can never drop another's settings,
   - serializes writes with a `settings.json.lock` file, so two open Pi windows cannot lose each other's updates (a lock older than 5s from a crashed process is broken automatically),
   - writes to `settings.json.tmp-<pid>-<ts>`, fsyncs it, and renames it into place, so a crash cannot leave a truncated file,
   - reports write failures (read-only home directory, unexpected JSON) as a notification instead of silently not saving,
-  - re-reads the file when another session changes a relevant key, so `/freehand`, `/gitleaks`, `/advisor`, and `/review model` converge across windows without `/reload`,
+  - re-reads the file when another session changes a relevant key, so `/freehand`, `/gitleaks`, `/advisor`, and `/review` settings converge across windows without `/reload`,
   - validates known keys: a malformed value is reported once per session ("settings.json \"advisor\": \"minSeverity\" must be one of ...") and never blocks startup or overwrites the file.
