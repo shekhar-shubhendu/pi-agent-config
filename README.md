@@ -58,7 +58,7 @@ FreeHand, Gitleaks, LiteLLM, Reviewer, and Advisor display their state in Pi's i
 
 - Enabled by default. Inspired by Microsoft's [FreeHand](https://github.com/microsoft/FreeHand) harness.
 - Uses a [short system prompt](extensions/freehand-like.md), keeps skills and MCP tools available, and hides `read`, `edit`, and `write` by default. File operations go through `bash`.
-- Gives the model a `context` tool to list, edit, or summarize conversation history. The per-turn meter reports context use, cost, and elapsed time, with a prune hint above 70%.
+- Gives the model a `context` tool to list, edit, or summarize conversation history. The per-turn meter reports context use, total input with cache reads and writes, cost, and elapsed time, with a prune hint at 70% or higher. Meter notes stay in the model transcript so ordinary follow-ups can reuse the same prompt prefix; pruning earlier messages still changes it.
 - Set `freehand.hideTools` to change which tools are hidden. A project `freehand` setting takes precedence over the global setting.
 - Disable automatic compaction for manual context management: set `"compaction": { "enabled": false }` in `.pi/settings.json`.
 

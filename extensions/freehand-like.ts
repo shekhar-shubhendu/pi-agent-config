@@ -58,6 +58,7 @@ import {
 const PROMPT = readFileSync(new URL("./freehand-like.md", import.meta.url), "utf8").trim();
 
 const CONTEXT_TOOL = "context";
+const METER_NOTE = "freehand-meter";
 const MCP_PREFIX = "mcp__";
 const MCP_RESOURCE_TOOLS = ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
 const SETTINGS_KEY = "freehand";
@@ -271,7 +272,6 @@ type ContextEdit = QueuedEdit;
 
 export default function (pi: ExtensionAPI) {
   const edits: ContextEdit[] = [];
-  let lastMeter: string | null = null;
   let startedAt = Date.now();
   /** Running cost of the current run, so the meter does not reset every turn. */
   let runCost = 0;
@@ -410,7 +410,6 @@ export default function (pi: ExtensionAPI) {
     suspendedTools = [];
     // Drop work queued under the old mode so it cannot resurface later.
     edits.length = 0;
-    lastMeter = null;
   }
 
   /**
@@ -524,9 +523,18 @@ export default function (pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     if (!enabled) return;
     event.systemPromptOptions.forceSystemPrompt = buildPrompt(pi, event.systemPromptOptions, ctx.isProjectTrusted());
+
+    // Print mode requires the assistant to be the last message at the end of a run.
+    // Materialize its saved meter before the next prompt (including after a resume).
+    const pending = ctx.sessionManager.buildContextEntries().findLast((entry) =>
+      ((entry.type === "custom" || entry.type === "custom_message") && entry.customType === METER_NOTE) ||
+      (entry.type === "message" && entry.message.role !== "system"));
+    if (pending?.type === "custom" && typeof pending.data === "string") {
+      pi.sendMessage({ customType: METER_NOTE, content: pending.data, display: false }, { triggerTurn: false });
+    }
   });
 
-  // 2. At the end of each turn: apply queued context edits, then remember the meter.
+  // 2. At the end of each turn: apply queued context edits, then append the meter.
   pi.on("turn_end", (event, ctx) => {
     if (!enabled) return undefined;
 
@@ -560,40 +568,31 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
-    const usage = (event.message as {
-      usage?: { input?: number; output?: number; cost?: { total?: number } };
-    })?.usage;
+    if (event.outcome !== "completed" || event.message.role !== "assistant") {
+      return entries.length > event.entries.length ? { entries } : undefined;
+    }
+    const usage = event.message.usage;
     if (usage?.cost?.total != null) runCost += usage.cost.total;
     const contextUsage = ctx.getContextUsage();
-    lastMeter = formatContextMeter({
+    const meter = formatContextMeter({
       turnIndex: event.turnIndex + 1,
       tokens: contextUsage?.tokens ?? null,
       contextWindow: contextUsage?.contextWindow,
       inputTokens: usage?.input,
+      cacheReadTokens: usage?.cacheRead,
+      cacheWriteTokens: usage?.cacheWrite,
       outputTokens: usage?.output,
       turnCost: usage?.cost?.total,
       runCost,
       elapsedMs: Date.now() - startedAt,
     });
 
-    // Only return a proposal when context edits were added; the meter is
-    // delivered through the `context` event below, not as a session entry.
-    return entries.length > event.entries.length ? { entries } : undefined;
-  });
-
-  // 3. The meter enters the model's context as a note on the next request. This is
-  //    done through the `context` event (request-only, not persisted) so the stored
-  //    session still ends on the assistant's reply and print mode keeps working.
-  pi.on("context", (event) => {
-    if (!enabled || !lastMeter) return undefined;
-    const meter = lastMeter;
-    lastMeter = null;
-    return {
-      messages: [
-        ...event.messages,
-        { role: "user", content: [{ type: "text", text: meter }], timestamp: Date.now() },
-      ],
-    };
+    // Keep each model-facing meter in the transcript, after any tool results.
+    // A terminal print turn needs a state-only note until the next run starts.
+    entries.push(ctx.mode === "print" && event.toolResults.length === 0
+      ? { type: "custom", customType: METER_NOTE, data: meter }
+      : { type: "custom_message", customType: METER_NOTE, content: meter, display: false });
+    return { entries };
   });
 
   // Reset the clock when a run starts so elapsed time is per-run.

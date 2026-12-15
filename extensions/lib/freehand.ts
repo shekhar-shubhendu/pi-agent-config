@@ -161,7 +161,10 @@ export interface MeterInput {
   /** `null`/undefined when Pi cannot estimate the context yet. */
   tokens: number | null;
   contextWindow?: number;
+  /** Pi usage excludes cache reads and writes from this input count. */
   inputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   outputTokens?: number;
   /** Cost of this turn, when the provider reported one. */
   turnCost?: number;
@@ -194,7 +197,11 @@ export function formatContextMeter(input: MeterInput): string {
   }
 
   if (input.inputTokens != null) {
-    parts.push(`in ${formatTokenCount(input.inputTokens)} out ${formatTokenCount(input.outputTokens ?? 0)}`);
+    const total = input.inputTokens + (input.cacheReadTokens ?? 0) + (input.cacheWriteTokens ?? 0);
+    const cache = input.cacheReadTokens != null || input.cacheWriteTokens != null
+      ? ` (cache read ${formatTokenCount(input.cacheReadTokens ?? 0)}, write ${formatTokenCount(input.cacheWriteTokens ?? 0)})`
+      : "";
+    parts.push(`in ${formatTokenCount(total)}${cache} out ${formatTokenCount(input.outputTokens ?? 0)}`);
   }
 
   const turnCost = input.turnCost != null && input.turnCost > 0 ? input.turnCost : undefined;
