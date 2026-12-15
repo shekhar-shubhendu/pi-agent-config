@@ -221,6 +221,8 @@ Usage from a Pi session:
 /review on | off               # enable or disable new reviews (persisted)
 /review model [query|id]       # open searchable model picker (or set directly)
 /review model clear            # reset to active session model
+/review thinking [level]       # pick or set reviewer thinking level (persisted)
+/review thinking clear         # back to the session thinking level
 /review cancel                 # cancel active background review(s)
 /review status                 # show on/off state, model, and active review skill
 ```
@@ -268,6 +270,8 @@ Usage:
 /advisor model                 # searchable model picker (same one as /review model)
 /advisor model <provider>/<id> # set directly; an unknown spec opens the picker pre-filtered
 /advisor model clear           # inherit the session model
+/advisor thinking [level]      # pick or set advisor thinking level (persisted; default off)
+/advisor thinking clear        # back to off
 /advisor min aside|concern|blocker  # drop notes below this severity
 ```
 

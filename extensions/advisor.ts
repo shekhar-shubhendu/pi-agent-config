@@ -15,6 +15,7 @@
  *   /advisor                 status and help
  *   /advisor on|off          enable or disable (persisted)
  *   /advisor model [spec]    use another model, or clear to use the session model
+ *   /advisor thinking [lvl]  reasoning level for the advisor call, or clear for off
  *   /advisor min <severity>  aside | concern | blocker
  *
  * Settings live under `advisor` in ~/.pi/agent/settings.json.
@@ -50,9 +51,11 @@ import {
   type ModelCandidateLike,
 } from "./lib/advisor.ts";
 import { selectModel } from "./lib/model-picker.ts";
+import { parseThinkingLevelArg, selectThinkingLevel } from "./lib/thinking.ts";
 import { resolveReviewerModelSpec } from "./lib/model-list.ts";
 import { formatAdvisorStatusPill } from "./lib/status-ui.ts";
 import { defaultSettingsPath, settingWarnings, watchSettings } from "./lib/settings.ts";
+import type { ThinkingLevelSetting } from "./lib/thinking.ts";
 
 const STATUS_KEY = "advisor";
 const NOTE_CUSTOM_TYPE = "advisor-note";
@@ -189,6 +192,7 @@ export default function (pi: ExtensionAPI) {
       config.enabled,
       shortModelLabel(config.model),
       Boolean(lastError),
+      config.thinking,
     );
     debug(`status: ${text.replace(/\x1b\[[0-9;]*m/g, "")}`);
     const apply = () => {
@@ -288,7 +292,7 @@ export default function (pi: ExtensionAPI) {
           {
             signal,
             maxTokens: config.maxTokens,
-            reasoning: "off",
+            reasoning: config.thinking ?? "off",
             sessionId: ctx.sessionManager.getSessionId(),
           },
         )
@@ -370,6 +374,7 @@ export default function (pi: ExtensionAPI) {
     const lines = [
       `Advisor: ${config.enabled ? "on" : "off"}`,
       `Model: ${model}`,
+      `Thinking: ${config.thinking ?? "off"}`,
       `Min severity: ${config.minSeverity}`,
       `Notes this run: ${state.notesInRun}/${config.maxNotesPerRun}`,
     ];
@@ -377,7 +382,7 @@ export default function (pi: ExtensionAPI) {
     if (lastError) lines.push(`Last error: ${lastError}`);
     lines.push("");
     lines.push(
-      "Commands: /advisor on|off, /advisor model [provider/model|clear], /advisor min aside|concern|blocker",
+      "Commands: /advisor on|off, /advisor model [provider/model|clear], /advisor thinking [level|clear], /advisor min aside|concern|blocker",
     );
     return lines.join("\n");
   }
@@ -390,7 +395,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("advisor", {
-    description: "Pair-programming advisor: on|off, model, min severity, status",
+    description: "Pair-programming advisor: on|off, model, thinking, min severity, status",
     getArgumentCompletions: (prefix) => buildAdvisorCompletions(prefix, modelCandidates()),
     handler: async (args, ctx) => {
       latestModelRegistry = ctx.modelRegistry;
@@ -483,6 +488,44 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
+      if (first === "thinking") {
+        const applyThinking = (level: ThinkingLevelSetting | undefined) => {
+          const previous = config;
+          config = { ...config, thinking: level };
+          const saved = saveConfig(config);
+          if (!saved.ok) {
+            config = previous;
+            ctx.ui.notify(saved.error, "warning");
+            return;
+          }
+          refreshStatus(ctx);
+          ctx.ui.notify(
+            level ? `Advisor thinking set to ${level} (persisted in settings.json).` : "Advisor thinking reset to off.",
+            "info",
+          );
+        };
+        if (!remainder) {
+          if (!ctx.hasUI) {
+            ctx.ui.notify(`Advisor thinking: ${config.thinking ?? "off"}`, "info");
+            return;
+          }
+          const picked = await selectThinkingLevel(ctx, {
+            title: "Select advisor thinking level",
+            current: config.thinking,
+            clearLabel: "default (off)",
+          });
+          if (picked.cancelled) return;
+          applyThinking(picked.level);
+          return;
+        }
+        const parsed = parseThinkingLevelArg(remainder);
+        if (!parsed.ok) {
+          ctx.ui.notify(parsed.error, "warning");
+          return;
+        }
+        applyThinking(parsed.level);
+        return;
+      }
       if (first === "min") {
         const severity = remainder.toLowerCase() as AdvisorSeverity;
         if (!["aside", "concern", "blocker"].includes(severity)) {

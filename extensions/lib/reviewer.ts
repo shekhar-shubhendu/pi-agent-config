@@ -10,6 +10,7 @@ export {
   type ResolveModelResult,
 } from "./model-list.ts";
 import type { ModelCandidate } from "./model-list.ts";
+import { isThinkingLevel, parseThinkingLevelArg, THINKING_LEVELS, thinkingLevelCompletions, type ThinkingLevelSetting } from "./thinking.ts";
 import { mutateSettings, readSettings, registerSettingValidator } from "./settings.ts";
 
 export const REVIEWER_SUBAGENT_ENV = "PI_REVIEWER_SUBAGENT";
@@ -31,6 +32,9 @@ export type ReviewCommandAction =
   | { type: "model-interactive" }
   | { type: "model-clear" }
   | { type: "model-set"; spec: string }
+  | { type: "thinking-interactive" }
+  | { type: "thinking-set"; level: ThinkingLevelSetting | undefined }
+  | { type: "thinking-invalid"; error: string }
   | { type: "cancel" }
   | { type: "view" }
   | { type: "review"; target: string };
@@ -131,7 +135,6 @@ export interface RunReviewSubagentOptions {
   reviewSkill?: SkillSummary;
   cwd: string;
   model?: string;
-  inheritsSessionModel?: boolean;
   thinkingLevel?: string;
   agentDir?: string;
   forwardedArgs?: string[];
@@ -161,11 +164,16 @@ function normalizeReviewerSetting(value: unknown): Record<string, unknown> {
   return {};
 }
 
-export function loadReviewerConfig(settingsFilePath: string): { enabled: boolean; model: string | undefined } {
-  const { enabled, model } = normalizeReviewerSetting(readSettings(settingsFilePath).reviewer);
+export function loadReviewerConfig(settingsFilePath: string): {
+  enabled: boolean;
+  model: string | undefined;
+  thinking: ThinkingLevelSetting | undefined;
+} {
+  const { enabled, model, thinking } = normalizeReviewerSetting(readSettings(settingsFilePath).reviewer);
   return {
     enabled: enabled !== false,
     model: typeof model === "string" ? model.trim() || undefined : undefined,
+    thinking: isThinkingLevel(thinking) ? thinking : undefined,
   };
 }
 
@@ -184,11 +192,19 @@ registerSettingValidator("reviewer", (value) => {
   if (model !== undefined && (typeof model !== "string" || !model.trim())) {
     return '"model" must be a "provider/model" string';
   }
+  const { thinking } = value as Record<string, unknown>;
+  if (thinking !== undefined && !isThinkingLevel(thinking)) {
+    return `"thinking" must be one of ${THINKING_LEVELS.join(", ")}`;
+  }
   return undefined;
 });
 
 /** Update only the requested field, atomically preserving concurrent settings changes. */
-function saveReviewerSetting(settingsFilePath: string, key: "model" | "enabled", value: string | boolean | undefined): void {
+function saveReviewerSetting(
+  settingsFilePath: string,
+  key: "model" | "enabled" | "thinking",
+  value: string | boolean | undefined,
+): void {
   const result = mutateSettings((current) => {
     const existing = normalizeReviewerSetting(current.reviewer);
     if (value === undefined) delete existing[key];
@@ -200,6 +216,10 @@ function saveReviewerSetting(settingsFilePath: string, key: "model" | "enabled",
 
 export function savePersistedReviewerModel(settingsFilePath: string, model: string | undefined): void {
   saveReviewerSetting(settingsFilePath, "model", model?.trim() || undefined);
+}
+
+export function savePersistedReviewerThinking(settingsFilePath: string, level: ThinkingLevelSetting | undefined): void {
+  saveReviewerSetting(settingsFilePath, "thinking", level);
 }
 
 export function saveReviewerEnabled(settingsFilePath: string, enabled: boolean): void {
@@ -365,6 +385,7 @@ const COMMAND_COMPLETIONS = [
   { value: "on", label: "on", description: "Enable new reviews" },
   { value: "off", label: "off", description: "Disable new reviews" },
   { value: "model", label: "model", description: "Configure or view the reviewer model" },
+  { value: "thinking", label: "thinking", description: "Set the reviewer thinking level" },
   { value: "view", label: "view", description: "Open review inspector overlay (Ctrl+R / Cmd+R)" },
   { value: "cancel", label: "cancel", description: "Cancel active background review(s)" },
   { value: "status", label: "status", description: "Show reviewer state, model, and active review skill" },
@@ -375,6 +396,11 @@ export function buildReviewCompletions(prefix: string, getModels: () => readonly
   const trimmedStart = prefix.trimStart();
   const firstSpace = trimmedStart.search(/\s/);
   const command = (firstSpace < 0 ? trimmedStart : trimmedStart.slice(0, firstSpace)).toLowerCase();
+  if (command === "thinking") {
+    const rest = firstSpace < 0 ? "" : trimmedStart.slice(firstSpace).trimStart();
+    const items = thinkingLevelCompletions(rest, "thinking ");
+    return items.length > 0 ? items : null;
+  }
   if (command === "model") {
     const rest = firstSpace < 0 ? "" : trimmedStart.slice(firstSpace).trimStart().toLowerCase();
     const items: Array<{ value: string; label: string; description?: string }> = [];
@@ -417,6 +443,12 @@ export function parseReviewCommand(rawArgs: string): ReviewCommandAction {
   }
   if ((first === "view" || first === "inspect") && !rest) {
     return { type: "view" };
+  }
+  if (first === "thinking") {
+    if (!rest) return { type: "thinking-interactive" };
+    const parsed = parseThinkingLevelArg(rest);
+    // Reject bad levels here instead of treating them as a review target.
+    return parsed.ok ? { type: "thinking-set", level: parsed.level } : { type: "thinking-invalid", error: parsed.error };
   }
   if (first === "model") {
     if (!rest) return { type: "model-interactive" };
@@ -759,7 +791,7 @@ export async function runReviewSubagent(options: RunReviewSubagentOptions): Prom
   if (options.model) {
     args.push("--model", options.model);
   }
-  if (options.inheritsSessionModel && options.thinkingLevel) {
+  if (options.thinkingLevel) {
     args.push("--thinking", options.thinkingLevel);
   }
 

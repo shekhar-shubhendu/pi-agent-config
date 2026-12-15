@@ -9,6 +9,7 @@
 
 import { readFileSync } from "node:fs";
 import { readSettings, registerSettingValidator, updateSetting } from "./settings.ts";
+import { isThinkingLevel, THINKING_LEVELS, thinkingLevelCompletions, type ThinkingLevelSetting } from "./thinking.ts";
 
 export type AdvisorSeverity = "none" | "aside" | "concern" | "blocker";
 
@@ -25,6 +26,8 @@ export interface AdvisorConfig {
   timeoutMs: number;
   /** Output budget for the advisor. */
   maxTokens: number;
+  /** Reasoning level for the advisor call. Unset means "off", as before. */
+  thinking?: ThinkingLevelSetting;
 }
 
 export const DEFAULT_ADVISOR_CONFIG: AdvisorConfig = {
@@ -76,9 +79,11 @@ export function parseAdvisorConfig(raw: unknown): AdvisorConfig {
   }
   const data = raw as Record<string, unknown>;
   const model = typeof data.model === "string" && data.model.trim() ? data.model.trim() : undefined;
+  const thinking = isThinkingLevel(data.thinking) ? data.thinking : undefined;
   return {
     enabled: typeof data.enabled === "boolean" ? data.enabled : DEFAULT_ADVISOR_CONFIG.enabled,
     ...(model ? { model } : {}),
+    ...(thinking ? { thinking } : {}),
     minSeverity: isAdvisorSeverity(data.minSeverity)
       ? data.minSeverity
       : DEFAULT_ADVISOR_CONFIG.minSeverity,
@@ -151,6 +156,9 @@ registerSettingValidator("advisor", (value) => {
   if (data.model !== undefined && (typeof data.model !== "string" || !data.model.trim())) {
     return '"model" must be a "provider/model" string';
   }
+  if (data.thinking !== undefined && !isThinkingLevel(data.thinking)) {
+    return `"thinking" must be one of ${THINKING_LEVELS.join(", ")}`;
+  }
   if (data.minSeverity !== undefined && !isAdvisorSeverity(data.minSeverity)) {
     return '"minSeverity" must be one of none, aside, concern, blocker';
   }
@@ -178,6 +186,7 @@ export function saveAdvisorConfigToFile(path: string, config: AdvisorConfig): Ad
     maxTokens: config.maxTokens,
   };
   if (config.model) value.model = config.model;
+  if (config.thinking) value.thinking = config.thinking;
   const result = updateSetting("advisor", value, { path });
   return result.ok ? { ok: true } : { ok: false, error: result.error };
 }
@@ -199,6 +208,7 @@ const ADVISOR_SUBCOMMANDS: readonly AdvisorCompletion[] = [
   { value: "on", label: "on", description: "Enable the advisor (persisted)" },
   { value: "off", label: "off", description: "Disable the advisor" },
   { value: "model ", label: "model", description: "Pick or set the advisor model" },
+  { value: "thinking ", label: "thinking", description: "Set the advisor reasoning level" },
   { value: "min ", label: "min", description: "Drop notes below a severity" },
   { value: "status", label: "status", description: "Show advisor status" },
   { value: "help", label: "help", description: "Show /advisor usage" },
@@ -225,7 +235,7 @@ export function buildAdvisorCompletions(
     // Once a subcommand with arguments is complete ("min", "model"), offer its
     // arguments instead of the subcommand again, so picking it from the list
     // leads straight to aside/concern/blocker or the model list.
-    if (lower === "min" || lower === "model") {
+    if (lower === "min" || lower === "model" || lower === "thinking") {
       return buildAdvisorCompletions(`${lower} `, models);
     }
     const matches = ADVISOR_SUBCOMMANDS.filter((item) => item.value.startsWith(lower));
@@ -235,6 +245,11 @@ export function buildAdvisorCompletions(
   const command = trimmed.slice(0, firstSpace).toLowerCase();
   const rest = trimmed.slice(firstSpace).trimStart();
   const lowerRest = rest.toLowerCase();
+
+  if (command === "thinking") {
+    const items = thinkingLevelCompletions(lowerRest, "thinking ");
+    return items.length > 0 ? items : null;
+  }
 
   if (command === "min") {
     const items = SEVERITY_COMPLETIONS.filter((item) => item.label.startsWith(lowerRest));

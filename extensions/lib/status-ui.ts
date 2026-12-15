@@ -107,11 +107,17 @@ function formatStyledRoute(t: StatusTheme, route: string): string {
   return t.fg("accent", route);
 }
 
+/** Trailing " [level]" for a status pill, or "" when no level is configured. */
+function thinkingBadge(t: StatusTheme, level: string | undefined): string {
+  return level ? ` ${t.fg("dim", `[${level}]`)}` : "";
+}
+
 export function formatReviewerStatusPill(
   theme: Theme | StatusTheme | undefined,
   configuredModel: string | undefined,
   activeCount: number,
   activeReviews?: readonly ActiveReviewStatusInfo[],
+  thinking?: string,
 ): string {
   const t = resolveTheme(theme);
 
@@ -167,7 +173,7 @@ export function formatReviewerStatusPill(
   return formatStatusPill(
     t,
     "toolPendingBg",
-    `${t.fg("mdLink", "◎")} ${t.fg("muted", "Reviewer")} ${t.fg("text", label)}`,
+    `${t.fg("mdLink", "◎")} ${t.fg("muted", "Reviewer")} ${t.fg("text", label)}${thinkingBadge(t, thinking)}`,
   );
 }
 
@@ -176,6 +182,7 @@ export function formatAdvisorStatusPill(
   enabled: boolean,
   modelLabel: string,
   hasError = false,
+  thinking?: string,
 ): string {
   const t = resolveTheme(theme);
   if (!enabled) {
@@ -189,6 +196,6 @@ export function formatAdvisorStatusPill(
   return formatStatusPill(
     t,
     "toolPendingBg",
-    `${t.fg("accent", "◎")} ${t.fg("muted", "Advisor")} ${t.fg("text", modelLabel)}${warning}`,
+    `${t.fg("accent", "◎")} ${t.fg("muted", "Advisor")} ${t.fg("text", modelLabel)}${thinkingBadge(t, thinking)}${warning}`,
   );
 }

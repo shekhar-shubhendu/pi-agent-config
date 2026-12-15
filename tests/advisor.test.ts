@@ -279,7 +279,7 @@ test('shouldForceTurn only spends a turn on notes that ask for an answer', () =>
 test('buildAdvisorCompletions completes subcommands on the first token', () => {
   const all = buildAdvisorCompletions('');
   assert.ok(all);
-  assert.deepEqual(all.map((i) => i.value), ['on', 'off', 'model ', 'min ', 'status', 'help']);
+  assert.deepEqual(all.map((i) => i.value), ['on', 'off', 'model ', 'thinking ', 'min ', 'status', 'help']);
 
   const m = buildAdvisorCompletions('m');
   assert.deepEqual(m?.map((i) => i.label), ['model', 'min']);

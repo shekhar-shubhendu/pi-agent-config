@@ -68,19 +68,19 @@ test("persists reviewer enabled separately from the model while preserving legac
   const dir = await mkdtemp(join(tmpdir(), "pi-reviewer-toggle-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, "settings.json");
-  assert.deepEqual(loadReviewerConfig(file), { enabled: true, model: undefined });
+  assert.deepEqual(loadReviewerConfig(file), { enabled: true, model: undefined, thinking: undefined });
 
   await writeFile(file, JSON.stringify({ reviewer: "openai/o3", freehand: true }));
   saveReviewerEnabled(file, false);
-  assert.deepEqual(loadReviewerConfig(file), { enabled: false, model: "openai/o3" });
+  assert.deepEqual(loadReviewerConfig(file), { enabled: false, model: "openai/o3", thinking: undefined });
   assert.deepEqual(JSON.parse(await readFile(file, "utf8")), {
     reviewer: { enabled: false, model: "openai/o3" }, freehand: true,
   });
 
   savePersistedReviewerModel(file, "anthropic/claude-opus-4-6");
-  assert.deepEqual(loadReviewerConfig(file), { enabled: false, model: "anthropic/claude-opus-4-6" });
+  assert.deepEqual(loadReviewerConfig(file), { enabled: false, model: "anthropic/claude-opus-4-6", thinking: undefined });
   savePersistedReviewerModel(file, undefined);
-  assert.deepEqual(loadReviewerConfig(file), { enabled: false, model: undefined });
+  assert.deepEqual(loadReviewerConfig(file), { enabled: false, model: undefined, thinking: undefined });
   saveReviewerEnabled(file, true);
   assert.deepEqual(JSON.parse(await readFile(file, "utf8")), { reviewer: { enabled: true }, freehand: true });
 

@@ -45,6 +45,7 @@ import {
   getLatestToolCallSummary,
   loadReviewerConfig,
   parseReviewCommand,
+  savePersistedReviewerThinking,
   resolveReviewerModelSpec,
   REVIEWER_SUBAGENT_ENV,
   runReviewSubagent,
@@ -58,6 +59,7 @@ import {
   type SkillSummary,
 } from "./lib/reviewer.ts";
 import { selectModel, type ModelPick } from "./lib/model-picker.ts";
+import { selectThinkingLevel, type ThinkingLevelSetting } from "./lib/thinking.ts";
 import { formatReviewerStatusPill, formatToggleStatus } from "./lib/status-ui.ts";
 import { defaultSettingsPath, settingWarnings, watchSettings } from "./lib/settings.ts";
 
@@ -169,6 +171,8 @@ function renderHelpText(): string {
     "  /review on | off              Enable or disable new reviews (persisted)",
     "  /review model [provider/id]    Pick or set the reviewer model (persisted)",
     "  /review model clear            Reset to use the active session model",
+    "  /review thinking [level]       Pick or set the reviewer thinking level (persisted)",
+    "  /review thinking clear         Unset (session level, or model default if a model is pinned)",
     "  /review view                   Open review inspector overlay (Ctrl+R / Cmd+R)",
     "  /review cancel                 Cancel active background review(s)",
     "  /review status                 Show on/off state, model, and review skill",
@@ -206,9 +210,9 @@ export default function (pi: ExtensionAPI) {
 
   const initialCwd = process.cwd();
   const forwardedArgs = extractForwardedExtensionArgs(process.argv, initialCwd);
-  let { enabled, model: configuredModel } = loadReviewerConfig(defaultSettingsPath());
+  let { enabled, model: configuredModel, thinking: configuredThinking } = loadReviewerConfig(defaultSettingsPath());
   function reloadReviewerConfig() {
-    ({ enabled, model: configuredModel } = loadReviewerConfig(defaultSettingsPath()));
+    ({ enabled, model: configuredModel, thinking: configuredThinking } = loadReviewerConfig(defaultSettingsPath()));
   }
   let unwatchSettings: (() => void) | undefined;
   let unwatchTerminalInput: (() => void) | undefined;
@@ -444,7 +448,7 @@ export default function (pi: ExtensionAPI) {
       "reviewer",
       !enabled && activeReviewEntries.size === 0
         ? formatToggleStatus(targetCtx.ui.theme, "Reviewer", false)
-        : formatReviewerStatusPill(targetCtx.ui.theme, configuredModel, activeReviewEntries.size, activeInfo),
+        : formatReviewerStatusPill(targetCtx.ui.theme, configuredModel, activeReviewEntries.size, activeInfo, configuredThinking),
     );
   }
 
@@ -593,8 +597,8 @@ export default function (pi: ExtensionAPI) {
         reviewSkill,
         cwd: params.cwd,
         model,
-        inheritsSessionModel,
-        thinkingLevel: inheritsSessionModel ? params.ctx.thinkingLevel : undefined,
+        // A configured level wins; otherwise a review on the session model follows the session level.
+        thinkingLevel: configuredThinking ?? (inheritsSessionModel ? params.ctx.thinkingLevel : undefined),
         agentDir: getAgentDir(),
         forwardedArgs,
         signal: controller.signal,
@@ -815,8 +819,13 @@ export default function (pi: ExtensionAPI) {
       }
 
       if (action.type === "status") {
-        const { model } = resolveEffectiveModel(ctx);
+        const { model, inheritsSessionModel } = resolveEffectiveModel(ctx);
         const skill = currentReviewSkill(skills);
+        const thinkingInfo = configuredThinking
+          ? `${configuredThinking} (persisted in settings.json)`
+          : inheritsSessionModel
+            ? "(session level)"
+            : "(model default)";
         const modelInfo = configuredModel
           ? `${configuredModel} (persisted in settings.json)`
           : model
@@ -824,12 +833,54 @@ export default function (pi: ExtensionAPI) {
             : "(no model configured)";
         const skillInfo = skill ? `${skill.name} (${skill.filePath})` : "none (using extensions/reviewer.md)";
         ctx.ui.notify(
-          `Reviewer: ${enabled ? "on" : "off"}\nReviewer model: ${modelInfo}\nReview skill: ${skillInfo}`,
+          `Reviewer: ${enabled ? "on" : "off"}\nReviewer model: ${modelInfo}\nReviewer thinking: ${thinkingInfo}\nReview skill: ${skillInfo}`,
           "info",
         );
         return;
       }
 
+      if (action.type === "thinking-invalid") {
+        ctx.ui.notify(action.error, "warning");
+        return;
+      }
+      // What an unset level means: a pinned model uses its own default, otherwise the session level.
+      const thinkingDefaultLabel = () => (configuredModel ? "model default" : "session level");
+      const applyThinkingSelection = (level: ThinkingLevelSetting | undefined) => {
+        try {
+          savePersistedReviewerThinking(defaultSettingsPath(), level);
+        } catch (error) {
+          ctx.ui.notify(
+            `Failed to save reviewer thinking: ${error instanceof Error ? error.message : String(error)}`,
+            "error",
+          );
+          return;
+        }
+        configuredThinking = level;
+        ctx.ui.notify(
+          level
+            ? `Reviewer thinking set to ${level} (persisted in settings.json).`
+            : `Reviewer thinking reset to ${thinkingDefaultLabel()}.`,
+          "info",
+        );
+      };
+      if (action.type === "thinking-set") {
+        applyThinkingSelection(action.level);
+        return;
+      }
+      if (action.type === "thinking-interactive") {
+        if (!ctx.hasUI) {
+          ctx.ui.notify(`Reviewer thinking: ${configuredThinking ?? thinkingDefaultLabel()}`, "info");
+          return;
+        }
+        const picked = await selectThinkingLevel(ctx, {
+          title: "Select reviewer thinking level",
+          current: configuredThinking,
+          clearLabel: thinkingDefaultLabel(),
+        });
+        if (picked.cancelled) return;
+        applyThinkingSelection(picked.level);
+        return;
+      }
       if (action.type === "model-clear") {
         try {
           savePersistedReviewerModel(defaultSettingsPath(), undefined);
