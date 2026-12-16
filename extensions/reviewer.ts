@@ -29,14 +29,13 @@ import {
   type ModelRegistry,
   type Skill,
 } from "@earendil-works/pi-coding-agent";
-import { Box, Container, Markdown, Spacer, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { Box, Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
   buildReviewCompletions,
   buildReviewFailureText,
   extractForwardedExtensionArgs,
   findCodeReviewSkill,
-  formatReviewInspectorLines,
   isInspectorToggleKey,
   formatReviewerStatus,
   formatReviewModelDisplay,
@@ -53,12 +52,12 @@ import {
   saveReviewerEnabled,
   shortModelLabel,
   type ActiveReviewStatusInfo,
-  type ReviewMessage,
   type ReviewRunResult,
-  type ReviewStatus,
   type SkillSummary,
 } from "./lib/reviewer.ts";
-import { selectModel, type ModelPick } from "./lib/model-picker.ts";
+import { createReviewInspector, type ReviewInspectorEntry } from "./lib/reviewer-inspector.ts";
+import type { ModelPick } from "./lib/model-list.ts";
+import { selectModel } from "./lib/model-picker.ts";
 import { selectThinkingLevel, type ThinkingLevelSetting } from "./lib/thinking.ts";
 import { formatReviewerStatusPill, formatToggleStatus } from "./lib/status-ui.ts";
 import { defaultSettingsPath, settingWarnings, watchSettings } from "./lib/settings.ts";
@@ -185,22 +184,17 @@ export default function (pi: ExtensionAPI) {
     return;
   }
 
-  interface ActiveReviewEntry {
+  interface ActiveReviewEntry extends ReviewInspectorEntry {
     id: symbol;
     /** Small integer shown to the model and the user, e.g. "review 2". */
     label: number;
     source: "command" | "tool";
     target: string;
-    targetSummary: string;
-    requestedModel?: string;
-    resolvedModel?: string;
     isRouterModel: boolean;
     skillName?: string;
     turns: number;
     activity?: string;
     outputText?: string;
-    messages?: ReviewMessage[];
-    status?: ReviewStatus;
     durationMs?: number;
     controller: AbortController;
     cancelledByUser: boolean;
@@ -251,7 +245,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   let activeInspectorDone: (() => void) | undefined;
-  let activeInspectorUpdate: (() => void) | undefined;
+  let activeInspectorUpdate: ((entry: ActiveReviewEntry) => void) | undefined;
   let isInspectorOpening = false;
 
   async function toggleReviewInspector(ctx?: ExtensionContext): Promise<void> {
@@ -268,13 +262,14 @@ export default function (pi: ExtensionAPI) {
     const targetCtx = ctx.hasUI ? ctx : latestUiCtx;
     if (!targetCtx?.hasUI || isShuttingDown) return;
 
-    if (activeReviewEntries.size === 0) {
-      targetCtx.ui.notify("No active reviews to inspect.", "info");
+    if (activeInspectorDone || isInspectorOpening) {
+      activeInspectorDone?.();
       return;
     }
 
-    if (activeInspectorDone || isInspectorOpening) {
-      activeInspectorDone?.();
+    const entry = [...activeReviewEntries.values()].at(-1);
+    if (!entry) {
+      targetCtx.ui.notify("No active reviews to inspect.", "info");
       return;
     }
 
@@ -285,136 +280,37 @@ export default function (pi: ExtensionAPI) {
 
     isInspectorOpening = true;
     let ownDone: (() => void) | undefined;
-    let ownUpdate: (() => void) | undefined;
+    let ownUpdate: typeof activeInspectorUpdate;
 
     try {
       await targetCtx.ui.custom<void>(
         (tui, theme, keybindings, done) => {
-          let scrollOffset = 0;
-          let currentMaxScroll = 0;
-          let cachedWidth: number | undefined;
-          let cachedRows: number | undefined;
-          let cachedLines: string[] | undefined;
-
-          const invalidate = () => {
-            cachedWidth = undefined;
-            cachedRows = undefined;
-            cachedLines = undefined;
-          };
-
-          const onDone = () => {
-            done();
-          };
-
-          const onUpdate = () => {
-            invalidate();
+          const inspector = createReviewInspector({
+            tui,
+            theme,
+            keybindings,
+            getEntry: () => entry,
+            close: () => done(),
+            cancel: () => {
+              const count = abortAllActiveReviews(true);
+              if (count > 0) {
+                targetCtx.ui.notify(
+                  count === 1 ? "Cancelled active review." : `Cancelled ${count} active reviews.`,
+                  "info",
+                );
+              }
+              done();
+            },
+          });
+          ownDone = () => done();
+          ownUpdate = (updated) => {
+            if (updated !== entry) return;
+            inspector.invalidate();
             tui.requestRender();
           };
-
-          ownDone = onDone;
-          ownUpdate = onUpdate;
-          activeInspectorDone = onDone;
-          activeInspectorUpdate = onUpdate;
-
-          return {
-            render(width: number): string[] {
-              const totalRows =
-                (tui as unknown as { terminal?: { rows?: number } }).terminal?.rows ||
-                process.stdout.rows ||
-                24;
-
-              if (cachedLines && cachedWidth === width && cachedRows === totalRows) return cachedLines;
-              cachedWidth = width;
-              cachedRows = totalRows;
-
-              const entries = [...activeReviewEntries.values()];
-              const entry = entries.length > 0 ? entries[entries.length - 1] : undefined;
-
-              const result = formatReviewInspectorLines({
-                width,
-                totalRows,
-                entry,
-                scrollOffset,
-                theme,
-                measureWidth: visibleWidth,
-                truncate: truncateToWidth,
-              });
-
-              currentMaxScroll = result.maxScroll;
-              scrollOffset = result.effectiveScroll;
-              cachedLines = result.lines;
-              return cachedLines;
-            },
-
-            handleInput(data: string): void {
-              if (
-                data === "\x1b" ||
-                data === "q" ||
-                data === "Q" ||
-                isInspectorToggleKey(data) ||
-                keybindings.matches(data, "tui.select.cancel")
-              ) {
-                done();
-                return;
-              }
-
-              if (data === "c" || data === "C") {
-                const count = abortAllActiveReviews(true);
-                if (targetCtx.hasUI && count > 0) {
-                  targetCtx.ui.notify(
-                    count === 1 ? "Cancelled active review." : `Cancelled ${count} active reviews.`,
-                    "info",
-                  );
-                }
-                done();
-                return;
-              }
-
-              if (data === "\x1b[A" || data === "k" || keybindings.matches(data, "tui.select.up")) {
-                scrollOffset = Math.max(0, scrollOffset - 1);
-                invalidate();
-                tui.requestRender();
-                return;
-              }
-              if (data === "\x1b[B" || data === "j" || keybindings.matches(data, "tui.select.down")) {
-                scrollOffset = Math.min(currentMaxScroll, scrollOffset + 1);
-                invalidate();
-                tui.requestRender();
-                return;
-              }
-              if (data === "\x1b[5~" || data === "\x02") {
-                scrollOffset = Math.max(0, scrollOffset - 10);
-                invalidate();
-                tui.requestRender();
-                return;
-              }
-              if (data === "\x1b[6~" || data === "\x06") {
-                scrollOffset = Math.min(currentMaxScroll, scrollOffset + 10);
-                invalidate();
-                tui.requestRender();
-                return;
-              }
-              if (data === "g") {
-                scrollOffset = 0;
-                invalidate();
-                tui.requestRender();
-                return;
-              }
-              if (data === "G") {
-                scrollOffset = currentMaxScroll;
-                invalidate();
-                tui.requestRender();
-                return;
-              }
-            },
-
-            invalidate,
-
-            dispose() {
-              if (activeInspectorDone === ownDone) activeInspectorDone = undefined;
-              if (activeInspectorUpdate === ownUpdate) activeInspectorUpdate = undefined;
-            },
-          };
+          activeInspectorDone = ownDone;
+          activeInspectorUpdate = ownUpdate;
+          return inspector;
         },
         {
           overlay: true,
@@ -508,8 +404,8 @@ export default function (pi: ExtensionAPI) {
     for (const entry of activeReviewEntries.values()) {
       if (markCancelledByUser) entry.cancelledByUser = true;
       entry.controller.abort();
+      activeInspectorUpdate?.(entry);
     }
-    activeInspectorUpdate?.();
     return count;
   }
 
@@ -605,7 +501,12 @@ export default function (pi: ExtensionAPI) {
         onSpawn: (handle) => {
           entry.steer = handle.steer;
         },
+        onPartialMessage: (message) => {
+          entry.partialMessage = message;
+          activeInspectorUpdate?.(entry);
+        },
         onUpdate: (snapshot) => {
+          if (snapshot.usage.turns > entry.turns) entry.partialMessage = undefined;
           const prevResolved = entry.resolvedModel;
           entry.targetSummary = snapshot.targetSummary;
           entry.resolvedModel = snapshot.model;
@@ -621,19 +522,30 @@ export default function (pi: ExtensionAPI) {
           if (params.source === "command") {
             updateWidget(params.ctx);
           }
-          activeInspectorUpdate?.();
+          activeInspectorUpdate?.(entry);
           params.onUpdate?.(snapshot);
         },
       });
+      // The inspector keeps this entry while open, even after it leaves the active map.
+      entry.status = result.status;
+      entry.messages = result.messages;
+      entry.targetSummary = result.targetSummary;
+      entry.resolvedModel = result.model;
+      entry.errorMessage = result.errorMessage;
       return { result, cancelledByUser: entry.cancelledByUser };
+    } catch (error) {
+      entry.status = controller.signal.aborted ? "aborted" : "failed";
+      entry.errorMessage = error instanceof Error ? error.message : String(error);
+      throw error;
     } finally {
+      entry.partialMessage = undefined;
       activeReviewEntries.delete(id);
       if (params.signal) params.signal.removeEventListener("abort", onExternalAbort);
       updateStatus(params.ctx);
       if (params.source === "command") {
         updateWidget(params.ctx);
       }
-      activeInspectorUpdate?.();
+      activeInspectorUpdate?.(entry);
     }
   }
 
@@ -658,6 +570,7 @@ export default function (pi: ExtensionAPI) {
     rememberUiCtx(ctx);
     if (event.reason && event.reason !== "startup") {
       sessionGeneration += 1;
+      activeInspectorDone?.();
       abortAllActiveReviews(false);
     }
     reloadReviewerConfig();

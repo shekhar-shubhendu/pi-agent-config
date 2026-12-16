@@ -133,6 +133,7 @@ Add a `router` block to `~/.pi/agent/litellm.json`. Replace the decision model a
 | `/review <target>` | Pass a free-form review target or instructions |
 | `/review model [query or ID]`, `/review model clear` | Pick a model or restore session inheritance |
 | `/review thinking [level]`, `/review thinking clear` | Set a thinking level or restore the default |
+| `/review view` or `Ctrl+R` (`Cmd+R` in supported terminals) | Open the live reviewer transcript at the latest output. Scroll up to pause; press `G` or `End` to follow again. |
 | `/review on`, `/review off`, `/review status`, `/review cancel` | Toggle new reviews, check status, or cancel active reviews |
 
 ### Advisor

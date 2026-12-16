@@ -51,6 +51,7 @@ export interface ReviewUsage {
 
 export interface ReviewMessagePart {
   type: string;
+  id?: string;
   text?: string;
   name?: string;
   arguments?: Record<string, unknown>;
@@ -58,6 +59,9 @@ export interface ReviewMessagePart {
 
 export interface ReviewMessage {
   role: "user" | "assistant" | "toolResult";
+  toolCallId?: string;
+  toolName?: string;
+  isError?: boolean;
   content: ReviewMessagePart[];
   model?: string;
   provider?: string;
@@ -140,6 +144,8 @@ export interface RunReviewSubagentOptions {
   forwardedArgs?: string[];
   signal?: AbortSignal;
   onUpdate?: (result: ReviewRunResult) => void;
+  /** Visible assistant text only; not committed to review results or usage. */
+  onPartialMessage?: (message: ReviewMessage) => void;
   piCommand?: { command: string; args: string[] };
   env?: NodeJS.ProcessEnv;
   postExitCloseGraceMs?: number;
@@ -841,18 +847,47 @@ export async function runReviewSubagent(options: RunReviewSubagentOptions): Prom
         const useDetachedGroup = process.platform !== "win32";
         const postExitGraceMs = options.postExitCloseGraceMs ?? 500;
 
+        const partialText = new Map<number, string>();
         const processLine = (line: string) => {
           if (!line.trim()) return;
-          let event: { type?: string; message?: ReviewMessage };
+          let event: {
+            type?: string;
+            message?: ReviewMessage;
+            assistantMessageEvent?: { type: string; contentIndex: number; delta?: string; content?: string };
+          };
           try {
-            event = JSON.parse(line) as { type?: string; message?: ReviewMessage };
+            event = JSON.parse(line);
           } catch {
+            return;
+          }
+          if (event.type === "message_update") {
+            if (!options.onPartialMessage) return;
+            // Current Pi JSON sends text deltas without a message snapshot. Older releases
+            // include the accumulated message, which can be passed through as visible text.
+            if (event.message?.role === "assistant") {
+              const content = event.message.content.filter((part) => part.type === "text" && part.text);
+              if (content.length) options.onPartialMessage({ role: "assistant", content });
+              return;
+            }
+            const update = event.assistantMessageEvent;
+            if (!update || !Number.isInteger(update.contentIndex) || update.contentIndex < 0) return;
+            const previous = partialText.get(update.contentIndex) ?? "";
+            const next = update.type === "text_delta" && typeof update.delta === "string" ? previous + update.delta
+              : update.type === "text_end" && typeof update.content === "string" ? update.content
+              : previous;
+            if (next !== previous) {
+              partialText.set(update.contentIndex, next);
+              const content = [...partialText.entries()].sort(([a], [b]) => a - b)
+                .map(([, text]) => ({ type: "text", text }));
+              options.onPartialMessage({ role: "assistant", content });
+            }
             return;
           }
           if (!event.message) return;
           const msg = event.message;
 
           if (event.type === "message_start") {
+            if (msg.role === "assistant") partialText.clear();
             if (msg.role === "assistant" && msg.model) {
               const resolved = msg.provider ? `${msg.provider}/${msg.model}` : msg.model;
               if (resolved !== currentResult.model) {
@@ -869,6 +904,7 @@ export async function runReviewSubagent(options: RunReviewSubagentOptions): Prom
 
           currentResult.messages.push(msg);
           if (msg.role === "assistant") {
+            partialText.clear();
             currentResult.usage.turns += 1;
             currentResult.usage.input += msg.usage?.input ?? 0;
             currentResult.usage.output += msg.usage?.output ?? 0;
@@ -1058,82 +1094,6 @@ export function isInspectorToggleKey(data: string): boolean {
   );
 }
 
-export interface ReviewInspectorEntryLike {
-  targetSummary: string;
-  turns: number;
-  requestedModel?: string;
-  resolvedModel?: string;
-  isRouterModel?: boolean;
-  skillName?: string;
-  activity?: string;
-  outputText?: string;
-  messages?: readonly ReviewMessage[];
-  status?: ReviewStatus;
-}
-
-function stripAnsi(text: string): string {
-  return text.replace(/\x1b\[[0-9;]*m/g, "");
-}
-
-function defaultVisibleWidth(text: string): number {
-  return stripAnsi(text).length;
-}
-
-function ansiAwareTruncate(text: string, maxWidth: number): string {
-  if (maxWidth <= 0) return "";
-  let visibleCount = 0;
-  let result = "";
-  const re = /(\x1b\[[0-9;]*m)|([^\x1b]+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(text)) !== null) {
-    if (match[1]) {
-      result += match[1];
-    } else if (match[2]) {
-      const chars = match[2];
-      for (const ch of chars) {
-        if (visibleCount >= maxWidth) {
-          result += "\x1b[0m";
-          return result;
-        }
-        result += ch;
-        visibleCount++;
-      }
-    }
-  }
-  return result;
-}
-
-export function wrapInspectorText(text: string, maxWidth: number): string[] {
-  const safeWidth = Math.max(1, maxWidth);
-  const sanitized = stripAnsi(text)
-    .replace(/\r\n?/g, "\n")
-    .replace(/\t/g, "  ");
-  const result: string[] = [];
-  for (const line of sanitized.split("\n")) {
-    if (line.length <= safeWidth) {
-      result.push(line);
-      continue;
-    }
-    for (let i = 0; i < line.length; i += safeWidth) {
-      result.push(line.slice(i, i + safeWidth));
-    }
-  }
-  return result;
-}
-
-export interface FormatReviewInspectorLinesOptions {
-  width: number;
-  totalRows: number;
-  entry?: ReviewInspectorEntryLike;
-  scrollOffset: number;
-  theme?: {
-    fg: (color: string, text: string) => string;
-    bold: (text: string) => string;
-  };
-  measureWidth?: (text: string) => number;
-  truncate?: (text: string, maxWidth: number) => string;
-}
-
 export function formatInspectorToolCall(name: string, args: Record<string, unknown> = {}): string {
   if (name === "bash" && typeof args.command === "string") {
     const cmd = args.command.replace(/\s+/g, " ").trim();
@@ -1170,11 +1130,11 @@ export function formatInspectorToolCall(name: string, args: Record<string, unkno
   }
 }
 
-export function formatInspectorToolResult(parts: ReviewMessagePart[]): string {
+export function formatInspectorToolResult(parts: ReviewMessagePart[], isError?: boolean): string {
   const textPart = parts.find((p) => p.type === "text" && typeof p.text === "string" && p.text.trim().length > 0);
-  if (!textPart || !textPart.text) return "✔ ok";
+  if (!textPart || !textPart.text) return isError ? "✖ error" : "✔ ok";
   const raw = textPart.text.trim();
-  const isErr = /^(error|failed|exception)\b/i.test(raw);
+  const isErr = isError ?? /^(error|failed|exception)\b/i.test(raw);
   const icon = isErr ? "✖" : "✔";
   const lines = raw.split("\n");
   if (lines.length > 1) {
@@ -1182,203 +1142,4 @@ export function formatInspectorToolResult(parts: ReviewMessagePart[]): string {
   }
   if (raw.length > 60) return `${icon} ${raw.slice(0, 60)}…`;
   return `${icon} ${raw || (isErr ? "error" : "ok")}`;
-}
-
-export function buildInspectorTimeline(entry: ReviewInspectorEntryLike): string[] {
-  const lines: string[] = [];
-  const messages = entry.messages ?? [];
-  let toolIndex = 1;
-
-  let lastAssistantIndex = -1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === "assistant") {
-      lastAssistantIndex = i;
-      break;
-    }
-  }
-
-  if (messages.length > 0) {
-    for (let i = 0; i < messages.length; i++) {
-      const msg = messages[i];
-      if (msg.role === "assistant") {
-        const isLastAssistantMessage = i === lastAssistantIndex;
-        const toolCalls = msg.content.filter((p) => p.type === "toolCall");
-        const textParts = msg.content.filter(
-          (p) => p.type === "text" && typeof p.text === "string" && p.text.trim(),
-        );
-
-        if (textParts.length > 0 && (!isLastAssistantMessage || toolCalls.length > 0)) {
-          for (const tp of textParts) {
-            lines.push(`💭 ${tp.text!.trim()}`);
-            lines.push("");
-          }
-        }
-
-        for (const tc of toolCalls) {
-          const desc = formatInspectorToolCall(tc.name || "tool", tc.arguments ?? {});
-          lines.push(`⚙ [${toolIndex++}] ${desc}`);
-        }
-      } else if (msg.role === "toolResult") {
-        const res = formatInspectorToolResult(msg.content);
-        lines.push(`    ↳ ${res}`);
-        lines.push("");
-      }
-    }
-  } else if (entry.activity) {
-    lines.push(`⚙ [1] ${entry.activity}`);
-    lines.push("");
-  }
-
-  // Active status indicator if still running
-  if (entry.status !== "completed" && entry.status !== "failed" && entry.status !== "aborted") {
-    lines.push("◉ (reviewer subagent running...)");
-    lines.push("");
-  }
-
-  // Final review findings / response if available
-  const lastAssistantMsg = lastAssistantIndex !== -1 ? messages[lastAssistantIndex] : undefined;
-  const lastAssistantHasToolCalls = lastAssistantMsg
-    ? lastAssistantMsg.content.some((p) => p.type === "toolCall")
-    : false;
-  const lastAssistantHasText = lastAssistantMsg
-    ? lastAssistantMsg.content.some(
-        (p) => p.type === "text" && typeof p.text === "string" && p.text.trim().length > 0,
-      )
-    : false;
-
-  const finalOutput =
-    lastAssistantMsg && !lastAssistantHasToolCalls && lastAssistantHasText
-      ? getFinalAssistantOutput(messages)
-      : entry.status === "completed" && !lastAssistantHasToolCalls
-        ? entry.outputText || getFinalAssistantOutput(messages)
-        : messages.length === 0
-          ? entry.outputText
-          : undefined;
-
-  if (finalOutput && finalOutput.trim()) {
-    lines.push("┄┄ Review Findings ┄┄");
-    lines.push("");
-    for (const line of finalOutput.trim().split("\n")) {
-      lines.push(line);
-    }
-    lines.push("");
-  }
-
-  if (entry.status === "completed") {
-    lines.push("✓ Review completed");
-  } else if (entry.status === "failed") {
-    lines.push("✗ Review failed");
-  } else if (entry.status === "aborted") {
-    lines.push("⏹ Review aborted");
-  }
-
-  return lines;
-}
-
-export function formatReviewInspectorLines(options: FormatReviewInspectorLinesOptions): {
-  lines: string[];
-  maxScroll: number;
-  effectiveScroll: number;
-} {
-  const width = Math.max(1, options.width);
-  const totalRows = Math.max(6, options.totalRows);
-  const measure = options.measureWidth ?? defaultVisibleWidth;
-  const truncate = options.truncate ?? ansiAwareTruncate;
-
-  const t = options.theme ?? {
-    fg: (_color: string, text: string) => text,
-    bold: (text: string) => text,
-  };
-
-  const innerWidth = Math.max(0, width - 2);
-
-  const padInside = (content: string, targetWidth: number): string => {
-    if (targetWidth <= 0) return "";
-    const vLen = measure(content);
-    if (vLen >= targetWidth) return truncate(content, targetWidth);
-    return content + " ".repeat(targetWidth - vLen);
-  };
-
-  if (!options.entry) {
-    const emptyLines: string[] = [];
-    const headerTitle = " Reviewer Inspector ";
-    const truncHeader = truncate(headerTitle, Math.max(0, width - 4));
-    const topFill = Math.max(0, width - 3 - measure(truncHeader));
-    emptyLines.push(t.fg("toolTitle", t.bold("┌─")) + t.fg("toolTitle", t.bold(truncHeader)) + t.fg("toolTitle", t.bold("─".repeat(topFill) + "┐")));
-
-    const msg = " No active reviews running. ";
-    emptyLines.push(`│${padInside(t.fg("muted", msg), innerWidth)}│`);
-
-    while (emptyLines.length < totalRows - 1) {
-      emptyLines.push(`│${" ".repeat(innerWidth)}│`);
-    }
-
-    const footer = ` [${t.fg("accent", "Esc")} / ${t.fg("accent", "q")} / ${t.fg("accent", "Ctrl+R")}] Close `;
-    const truncFooter = truncate(footer, Math.max(0, width - 4));
-    const bottomFill = Math.max(0, width - 3 - measure(truncFooter));
-    emptyLines.push(t.fg("dim", "└─") + truncFooter + t.fg("dim", "─".repeat(bottomFill) + "┘"));
-
-    return {
-      lines: emptyLines.map((l) => truncate(l, width)),
-      maxScroll: 0,
-      effectiveScroll: 0,
-    };
-  }
-
-  const entry = options.entry;
-  const safeTargetSummary = stripAnsi(entry.targetSummary).replace(/[\r\n\t]+/g, " ").trim();
-  const modelDisplay = formatReviewModelDisplay(
-    entry.requestedModel,
-    entry.resolvedModel,
-    entry.isRouterModel,
-  );
-
-  const lines: string[] = [];
-
-  // 1. Top border
-  const header = ` Reviewer Inspector: ${safeTargetSummary} · turn ${entry.turns} (${modelDisplay}${entry.skillName ? ` · ${entry.skillName}` : ""}) `;
-  const truncHeader = truncate(header, Math.max(0, width - 4));
-  const topFill = Math.max(0, width - 3 - measure(truncHeader));
-  lines.push(t.fg("toolTitle", t.bold("┌─")) + t.fg("toolTitle", t.bold(truncHeader)) + t.fg("toolTitle", t.bold("─".repeat(topFill) + "┐")));
-
-  // 2. Adaptive controls bar
-  let controlsText: string;
-  if (innerWidth >= 78) {
-    controlsText = ` Controls: ${t.fg("accent", "Esc")}/${t.fg("accent", "q")}/${t.fg("accent", "Ctrl+R")} Close  ·  ${t.fg("accent", "↑/↓")}/${t.fg("accent", "j/k")}/${t.fg("accent", "PgUp/PgDn")} Scroll  ·  ${t.fg("error", "c")} Cancel `;
-  } else if (innerWidth >= 50) {
-    controlsText = ` Controls: ${t.fg("accent", "Esc")}/${t.fg("accent", "q")} Close  ·  ${t.fg("accent", "↑/↓")} Scroll  ·  ${t.fg("error", "c")} Cancel `;
-  } else {
-    controlsText = ` ${t.fg("accent", "Esc")} Close  ·  ${t.fg("accent", "↑/↓")} Scroll  ·  ${t.fg("error", "c")} Cancel `;
-  }
-  lines.push(`│${padInside(controlsText, innerWidth)}│`);
-
-  // 3. Divider
-  lines.push(t.fg("dim", "├" + "─".repeat(innerWidth) + "┤"));
-
-  // 4. Unified Timeline (Tool calls in progress, thoughts, final findings)
-  const timelineRaw = buildInspectorTimeline(entry).join("\n");
-  const wrappedLines = wrapInspectorText(timelineRaw, Math.max(1, innerWidth - 2));
-
-  const overheadRows = 4; // header (1) + controls (1) + divider (1) + footer (1)
-  const viewHeight = Math.max(1, totalRows - overheadRows);
-  const maxScroll = Math.max(0, wrappedLines.length - viewHeight);
-  const effectiveScroll = Math.max(0, Math.min(Math.max(0, options.scrollOffset), maxScroll));
-
-  for (let i = 0; i < viewHeight; i++) {
-    const rawLine = wrappedLines[effectiveScroll + i] ?? "";
-    const formatted = `  ${rawLine}`;
-    lines.push(`│${padInside(formatted, innerWidth)}│`);
-  }
-
-  // 5. Footer
-  const scrollPct = maxScroll > 0 ? ` [Scroll: ${Math.round((effectiveScroll / maxScroll) * 100)}%] ` : " [Live] ";
-  const truncScrollPct = truncate(scrollPct, Math.max(0, width - 4));
-  const footerFill = Math.max(0, width - 3 - measure(truncScrollPct));
-  lines.push(t.fg("dim", "└─") + truncScrollPct + t.fg("dim", "─".repeat(footerFill) + "┘"));
-
-  return {
-    lines: lines.map((l) => truncate(l, width)),
-    maxScroll,
-    effectiveScroll,
-  };
 }
