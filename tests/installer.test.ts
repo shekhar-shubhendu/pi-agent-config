@@ -185,6 +185,7 @@ test("CLI integration: installs globally via PI_CODING_AGENT_DIR and locally via
   });
   assert.equal(listRun.status, 0);
   assert.match(listRun.stdout, /gitleaks-guard\textensions\/gitleaks-guard\.ts/);
+  assert.match(listRun.stdout, /memory\textensions\/memory\.ts/);
 
   // Global install
   const globalRun = spawnSync(

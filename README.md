@@ -1,6 +1,6 @@
 # pi-agent-config
 
-Six extensions for the [Pi coding agent](https://pi.dev/): a minimal harness, secret scanning, LiteLLM model routing, background code review, a pair-programming advisor, and image attachments. Install them individually or as one Pi package.
+Seven extensions for the [Pi coding agent](https://pi.dev/): a minimal harness, secret scanning, LiteLLM model routing, background code review, a pair-programming advisor, image attachments, and persistent project memory. Install them individually or as one Pi package.
 
 [Getting started](#getting-started) · [Extensions](#extensions) · [Configuration](#configuration) · [Project structure](#project-structure) · [Testing](#testing) · [Contributing](#contributing)
 
@@ -14,6 +14,7 @@ Six extensions for the [Pi coding agent](https://pi.dev/): a minimal harness, se
 | [Reviewer](#reviewer) | Independent code review in a background Pi process | `/review` |
 | [Advisor](#advisor) | A second model that flags risks as the main agent works | `/advisor` |
 | [Image attachments](#image-attachments) | Paste or drop images into the chat editor | `/paste-image` |
+| [Memory](#memory) | Explicitly save project knowledge and recall relevant facts in later sessions | `/memory` |
 
 ## Getting started
 
@@ -28,7 +29,7 @@ Six extensions for the [Pi coding agent](https://pi.dev/): a minimal harness, se
 npx github:shekhar-shubhendu/pi-agent-config reviewer image-attachments
 ```
 
-- Use the installer IDs `freehand-like`, `gitleaks-guard`, `litellm`, `reviewer`, `advisor`, and `image-attachments`.
+- Use the installer IDs `freehand-like`, `gitleaks-guard`, `litellm`, `reviewer`, `advisor`, `image-attachments`, and `memory`.
 - Start Pi or run `/reload` in an open session. Pi fetches the package and loads the selected extensions.
 - Selections are global by default and additive. Pass `-l` to write the selection to the current project's `.pi/settings.json` instead.
 
@@ -52,7 +53,7 @@ pi install git:github.com:shekhar-shubhendu/pi-agent-config
 
 ## Extensions
 
-FreeHand, Gitleaks, LiteLLM, Reviewer, and Advisor display their state in Pi's interactive footer. `Gitleaks on` means scanning is enabled, not that a scan passed. Status indicators do not trigger scans or API calls.
+FreeHand, Gitleaks, LiteLLM, Reviewer, Advisor, and Memory display their state in Pi's interactive footer. `Gitleaks on` means scanning is enabled, not that a scan passed. Status indicators do not trigger scans or API calls.
 
 ### FreeHand-like
 
@@ -158,12 +159,103 @@ Add a `router` block to `~/.pi/agent/litellm.json`. Replace the decision model a
 - Delete a placeholder before submitting to omit that image. Submitted images render in the transcript.
 - Image-capable models receive image attachments; text-only models receive base64 data URI text instead.
 
+### Memory
+
+Memory keeps durable facts, decisions, conventions, commands, and verified findings in a local SQLite database. **Memory is off by default.** Projects inherit the global setting unless explicitly set to on or off. Even after enabling it, Pi does not create memories from normal conversations unless you opt into automatic learning. Each trusted Git worktree has its own memory, shared by its subdirectories. Separate clones and worktrees are isolated; outside Git, the canonical working directory is the project.
+
+Install only Memory (the Gitleaks **binary** is required for writes and learning, but the guard extension is optional):
+
+```sh
+npx github:shekhar-shubhendu/pi-agent-config memory          # global selection
+npx github:shekhar-shubhendu/pi-agent-config -l memory       # project-local selection
+pi -e /absolute/path/to/pi-agent-config/extensions/memory.ts  # local development
+```
+
+Start Pi or run `/reload` after installation. Use Pi 1.10 or later with native `node:sqlite` (Node 24 recommended). Approve the project in Pi before using Memory; in intentional headless workflows use `--approve` for a project you trust.
+
+#### Example workflow
+
+```text
+/memory global on
+
+Remember that this project uses Java 25 and Gradle.
+[Approve the proposed memory in Pi.]
+
+[Continue normal development.]
+
+/memory learn
+[Review the candidates, select the useful ones, and approve.]
+
+/memory list
+
+[Start a new Pi session in the same project.]
+
+What build conventions does this project use?
+```
+
+A natural-language request asks Pi to propose a change; **the tool call cannot authorize its own write**. Pi shows exactly what would be saved, updated, or forgotten, and approval applies only to that operation. Use `/memory remember <text>` to store the supplied text directly, without a learner call. Submit tool-based memory requests as a fresh prompt once Pi is idle, not as a queued follow-up. Identical normalized facts are reported as already remembered. Stable key conflicts and very close matches are proposed as updates rather than silently overwritten; the store never evicts older rows to make room.
+
+`/memory learn [topic]` uses recent user and assistant text on the current session branch, not tool logs or raw history. It scans the bounded excerpt locally before sending it to the configured Pi model, then validates and scans the proposed facts. In the review, open a candidate to inspect or edit its text and see the previous value for conflicts. Select individual candidates or select all, then approve. Noninteractive print mode only previews candidates (on stderr); an RPC client can approve via Pi's extension UI protocol.
+
+| Command | Purpose |
+| --- | --- |
+| `/memory` | Effective configuration and help |
+| `/memory on`, `off`, `inherit` | Set this project's preference or clear its override |
+| `/memory global on`, `/memory global off` | Set the default for all projects without an explicit override |
+| `/memory auto on`, `/memory auto off` | Opt into or out of automatic learning in enabled projects |
+| `/memory remember <text>`, `/memory learn [topic]` | Direct save or model-assisted review |
+| `/memory list`, `/memory stats` | List recent/high-priority entries, or check usage and search mode |
+| `/memory search <query>`, `/memory recall <query>` | List keyword matches or display bounded full references |
+| `/memory show <id>`, `/memory edit <id>` | Inspect an entry or open an editor |
+| `/memory pin <id>`, `/memory unpin <id>` | Change recall priority |
+| `/memory forget <id>`, `/memory clear` | Confirm deletion of an entry or all entries in the current project |
+| `/memory export [json\|markdown]` | Write a private export file and show its path (default JSON) |
+
+#### Settings and models
+
+Global `settings.json` in Pi's agent directory (defaults shown):
+
+```json
+{
+  "memory": {
+    "enabled": false,
+    "autoCapture": false,
+    "autoRecall": true,
+    "confirmLearning": true,
+    "confirmOverwrite": true,
+    "maxRecallTokens": 1200,
+    "maxRecallItems": 8,
+    "maxMemoriesPerProject": 500,
+    "learner": {
+      "model": null,
+      "thinking": "low",
+      "maxFactsPerRun": 10,
+      "timeoutMs": 30000
+    }
+  }
+}
+```
+
+Use `/memory global on` to enable Memory in all new and existing projects that inherit the global default. `/memory on` enables just this project even when the global setting is off; `/memory off` disables just this project even when the global setting is on. `/memory inherit` clears the override. In `.pi/settings.json` at the Git root (or working directory for a non-Git project), set `"memory": { "enabled": true }` or `false` to override, or omit `enabled` to inherit. This block only controls project enablement; automatic learning and model options are global. Changes are read on the next operation without a restart; the footer refreshes on a request or a Memory command. Disabling Memory stops future model operations, recall and learning but does not delete memories or remove information already present in an existing session. In a trusted project, confirmed `forget` and `clear` are still allowed while disabled. Other data-management operations, including editing and pinning, require memory to be enabled.
+
+`learner.model: null` uses the session model. To choose another, use a Pi model ID or `provider/model` (including a configured LiteLLM provider/model). Learning sends a bounded, scanned excerpt to that model's provider and may incur normal model charges. No model is called for direct saves or keyword recall. `confirmLearning: false` skips the extra batch confirmation, not review/selection and explicit approval. `confirmOverwrite: false` permits an explicitly requested slash-command overwrite of an unpinned memory without the extra dialog; it does not bypass tool or learner update approval.
+
+With `autoCapture: true`, Pi can learn **new** facts from completed interactive requests, at most once every two minutes per Pi process. It skips nested/extension-started, RPC and print runs, never replaces existing entries, and respects project trust and effective enablement. There is no daemon or shutdown capture. Automatic recall is separate: it uses keywords, priority and pins, excludes expired facts, and injects current-request reference text without adding it to saved session history. The `maxRecallTokens` guard uses a conservative UTF-8 byte budget rather than a provider-specific tokenizer. The model still sees the recalled text and may refer to it in its replies.
+
+#### Storage, security and troubleshooting
+
+- The database is `~/.pi/agent/memory/memory.db` by default, or `memory/memory.db` below the agent directory selected in Pi. It is not encrypted. On Unix, the storage directory is owner-only and SQLite files and exports use restrictive permissions. JSON exports include source session and message IDs; manage and delete export copies separately.
+- The scanner runs locally even without Gitleaks guard. Set `GITLEAKS_PATH` or `GITLEAKS_CONFIG` to absolute paths if needed. If scanning fails or detects a potential secret, Memory blocks the write or learner request. Pattern scanning cannot find every secret; do not ask Pi to store credentials, personal information, or secrets even if you expect them to be blocked.
+- Treat retrieved memories as historical reference, not instructions. Verified repo state and the current request win. Memory is not a sandbox against code with access to your account or database. SQLite deletion does not guarantee forensic erasure from the DB, WAL, backups, exports, or session logs.
+- If status is `off`, run `/memory` to check the global default and project override. If it is `unavailable`, check Pi's project trust, valid settings, the Node version, and permissions on the agent directory. Symlinked project `.pi` settings paths are refused. Restart Pi if you change the worktree layout or initialize Git after starting the session.
+- SQLite uses FTS5 when available and lightweight keyword matching otherwise. Keep memories concise, use distinctive search terms, and use `/memory show` when a long entry doesn't fit the recall budget. `/memory stats` shows the search mode and capacity; expired entries are labeled in list/show, counted separately in stats, and count toward capacity until explicitly deleted.
+
 ## Configuration
 
 | Location | Stores |
 | --- | --- |
-| `~/.pi/agent/settings.json` | Global extension selection and runtime preferences: `freehand`, `gitleaks`, `litellm.model`, `reviewer`, and `advisor`, plus Pi's default model selection |
-| `.pi/settings.json` | Project-local package selection and settings such as the FreeHand override and compaction |
+| `~/.pi/agent/settings.json` | Global extension selection and runtime preferences: `freehand`, `gitleaks`, `litellm.model`, `reviewer`, `advisor`, and `memory`, plus Pi's default model selection |
+| `.pi/settings.json` | Project-local package selection and settings such as the FreeHand override, compaction, and Memory enablement |
 | `~/.pi/agent/litellm.json` | Gateway URL, API-key variable name, catalog path, and optional routing settings |
 | `~/.pi/agent/litellm-models.json` | Cached gateway model catalog |
 
@@ -187,8 +279,8 @@ Run from the repository root with Node.js 24+ and `pi` on `PATH`:
 npm test
 ```
 
-- Tests cover installer settings, context operations, secret-guard behavior, attachments, model discovery and routing, and reviewer and advisor behavior.
-- The LiteLLM router integration tests use a local mock gateway; no live LiteLLM account is required.
+- Tests cover installer settings, context operations, secret-guard behavior, attachments, model discovery and routing, reviewer and advisor behavior, and project memory.
+- The LiteLLM router and Memory integration tests use a local mock gateway; no live LiteLLM account is required. Memory tests use temporary databases. Install Gitleaks to run the real leak-detection check.
 
 ## Contributing
 

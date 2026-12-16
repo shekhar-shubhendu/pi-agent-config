@@ -13,7 +13,8 @@
       "extensions/litellm.ts",
       "extensions/reviewer.ts",
       "extensions/image-attachments.ts",
-      "extensions/advisor.ts"
+      "extensions/advisor.ts",
+      "extensions/memory.ts"
     ]
   },
   "scripts": {
