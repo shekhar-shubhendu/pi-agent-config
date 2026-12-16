@@ -12,8 +12,8 @@
  * the reviewer subagent automatically loads and follows that skill instead of
  * the built-in fallback prompt (`extensions/reviewer.md`).
  *
- * The configured reviewer model is persisted across sessions in
- * `~/.pi/agent/settings.json` under `"reviewer": { "model": "<provider>/<id>" }`.
+ * The enabled state and configured model persist across sessions as
+ * `reviewer.enabled` and `reviewer.model` in `~/.pi/agent/settings.json`.
  */
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -29,36 +29,40 @@ import {
   type ModelRegistry,
   type Skill,
 } from "@earendil-works/pi-coding-agent";
-import { Box, Container, Markdown, Spacer, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { Box, Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
+  buildReviewCompletions,
   buildReviewFailureText,
   extractForwardedExtensionArgs,
   findCodeReviewSkill,
-  formatReviewInspectorLines,
   isInspectorToggleKey,
   formatReviewerStatus,
   formatReviewModelDisplay,
   formatReviewUsage,
   formatReviewWidgetTail,
   getLatestToolCallSummary,
-  loadPersistedReviewerModel,
+  loadReviewerConfig,
   parseReviewCommand,
+  savePersistedReviewerThinking,
   resolveReviewerModelSpec,
   REVIEWER_SUBAGENT_ENV,
   runReviewSubagent,
   savePersistedReviewerModel,
+  saveReviewerEnabled,
   shortModelLabel,
   type ActiveReviewStatusInfo,
-  type ReviewMessage,
   type ReviewRunResult,
-  type ReviewStatus,
   type SkillSummary,
 } from "./lib/reviewer.ts";
-import { selectModel, type ModelPick } from "./lib/model-picker.ts";
-import { formatReviewerStatusPill } from "./lib/status-ui.ts";
+import { createReviewInspector, type ReviewInspectorEntry } from "./lib/reviewer-inspector.ts";
+import type { ModelPick } from "./lib/model-list.ts";
+import { selectModel } from "./lib/model-picker.ts";
+import { selectThinkingLevel, type ThinkingLevelSetting } from "./lib/thinking.ts";
+import { formatReviewerStatusPill, formatToggleStatus } from "./lib/status-ui.ts";
 import { defaultSettingsPath, settingWarnings, watchSettings } from "./lib/settings.ts";
 
+const REVIEWER_DISABLED = "Reviewer is off. Use /review on to enable new reviews.";
 const REVIEW_MESSAGE_TYPE = "reviewer-result";
 const REVIEW_WIDGET_EXPAND_LINES = 12;
 const REVIEW_WIDGET_LINE_MAX_WIDTH = 120;
@@ -84,21 +88,6 @@ const INTERACTIVE_TARGET_PRESETS = [
   { label: "commit — Latest commit (HEAD)", target: "commit HEAD" },
   { label: "pr — Current branch pull request", target: "pr" },
   { label: "Custom target…", target: "__custom__" },
-] as const;
-
-const COMMAND_COMPLETIONS = [
-  { value: "staged", label: "staged", description: "Review staged git changes" },
-  { value: "unstaged", label: "unstaged", description: "Review unstaged working tree changes" },
-  { value: "uncommitted", label: "uncommitted", description: "Review all uncommitted changes" },
-  { value: "diff", label: "diff", description: "Review all uncommitted changes" },
-  { value: "pr", label: "pr", description: "Review a pull request (current branch or PR #/URL)" },
-  { value: "branch", label: "branch", description: "Review current branch diff against base branch" },
-  { value: "commit", label: "commit", description: "Review a commit or commit range" },
-  { value: "model", label: "model", description: "Configure or view the reviewer model" },
-  { value: "view", label: "view", description: "Open review inspector overlay (Ctrl+R / Cmd+R)" },
-  { value: "cancel", label: "cancel", description: "Cancel active background review(s)" },
-  { value: "status", label: "status", description: "Show reviewer model and active review skill" },
-  { value: "help", label: "help", description: "Show /review usage" },
 ] as const;
 
 interface ReviewDetails {
@@ -178,11 +167,14 @@ function renderHelpText(): string {
     "  /review branch [base] [notes]  Review current branch diff vs base",
     "  /review commit [ref] [notes]   Review a commit or range (default: HEAD)",
     "  /review <anything>             Free-form review target / instructions",
+    "  /review on | off              Enable or disable new reviews (persisted)",
     "  /review model [provider/id]    Pick or set the reviewer model (persisted)",
     "  /review model clear            Reset to use the active session model",
+    "  /review thinking [level]       Pick or set the reviewer thinking level (persisted)",
+    "  /review thinking clear         Unset (session level, or model default if a model is pinned)",
     "  /review view                   Open review inspector overlay (Ctrl+R / Cmd+R)",
     "  /review cancel                 Cancel active background review(s)",
-    "  /review status                 Show configured model and review skill",
+    "  /review status                 Show on/off state, model, and review skill",
   ].join("\n");
 }
 
@@ -192,22 +184,17 @@ export default function (pi: ExtensionAPI) {
     return;
   }
 
-  interface ActiveReviewEntry {
+  interface ActiveReviewEntry extends ReviewInspectorEntry {
     id: symbol;
     /** Small integer shown to the model and the user, e.g. "review 2". */
     label: number;
     source: "command" | "tool";
     target: string;
-    targetSummary: string;
-    requestedModel?: string;
-    resolvedModel?: string;
     isRouterModel: boolean;
     skillName?: string;
     turns: number;
     activity?: string;
     outputText?: string;
-    messages?: ReviewMessage[];
-    status?: ReviewStatus;
     durationMs?: number;
     controller: AbortController;
     cancelledByUser: boolean;
@@ -217,7 +204,10 @@ export default function (pi: ExtensionAPI) {
 
   const initialCwd = process.cwd();
   const forwardedArgs = extractForwardedExtensionArgs(process.argv, initialCwd);
-  let configuredModel = loadPersistedReviewerModel(defaultSettingsPath());
+  let { enabled, model: configuredModel, thinking: configuredThinking } = loadReviewerConfig(defaultSettingsPath());
+  function reloadReviewerConfig() {
+    ({ enabled, model: configuredModel, thinking: configuredThinking } = loadReviewerConfig(defaultSettingsPath()));
+  }
   let unwatchSettings: (() => void) | undefined;
   let unwatchTerminalInput: (() => void) | undefined;
   let latestModelRegistry: ModelRegistry | undefined;
@@ -255,7 +245,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   let activeInspectorDone: (() => void) | undefined;
-  let activeInspectorUpdate: (() => void) | undefined;
+  let activeInspectorUpdate: ((entry: ActiveReviewEntry) => void) | undefined;
   let isInspectorOpening = false;
 
   async function toggleReviewInspector(ctx?: ExtensionContext): Promise<void> {
@@ -272,13 +262,14 @@ export default function (pi: ExtensionAPI) {
     const targetCtx = ctx.hasUI ? ctx : latestUiCtx;
     if (!targetCtx?.hasUI || isShuttingDown) return;
 
-    if (activeReviewEntries.size === 0) {
-      targetCtx.ui.notify("No active reviews to inspect.", "info");
+    if (activeInspectorDone || isInspectorOpening) {
+      activeInspectorDone?.();
       return;
     }
 
-    if (activeInspectorDone || isInspectorOpening) {
-      activeInspectorDone?.();
+    const entry = [...activeReviewEntries.values()].at(-1);
+    if (!entry) {
+      targetCtx.ui.notify("No active reviews to inspect.", "info");
       return;
     }
 
@@ -289,136 +280,37 @@ export default function (pi: ExtensionAPI) {
 
     isInspectorOpening = true;
     let ownDone: (() => void) | undefined;
-    let ownUpdate: (() => void) | undefined;
+    let ownUpdate: typeof activeInspectorUpdate;
 
     try {
       await targetCtx.ui.custom<void>(
         (tui, theme, keybindings, done) => {
-          let scrollOffset = 0;
-          let currentMaxScroll = 0;
-          let cachedWidth: number | undefined;
-          let cachedRows: number | undefined;
-          let cachedLines: string[] | undefined;
-
-          const invalidate = () => {
-            cachedWidth = undefined;
-            cachedRows = undefined;
-            cachedLines = undefined;
-          };
-
-          const onDone = () => {
-            done();
-          };
-
-          const onUpdate = () => {
-            invalidate();
+          const inspector = createReviewInspector({
+            tui,
+            theme,
+            keybindings,
+            getEntry: () => entry,
+            close: () => done(),
+            cancel: () => {
+              const count = abortAllActiveReviews(true);
+              if (count > 0) {
+                targetCtx.ui.notify(
+                  count === 1 ? "Cancelled active review." : `Cancelled ${count} active reviews.`,
+                  "info",
+                );
+              }
+              done();
+            },
+          });
+          ownDone = () => done();
+          ownUpdate = (updated) => {
+            if (updated !== entry) return;
+            inspector.invalidate();
             tui.requestRender();
           };
-
-          ownDone = onDone;
-          ownUpdate = onUpdate;
-          activeInspectorDone = onDone;
-          activeInspectorUpdate = onUpdate;
-
-          return {
-            render(width: number): string[] {
-              const totalRows =
-                (tui as unknown as { terminal?: { rows?: number } }).terminal?.rows ||
-                process.stdout.rows ||
-                24;
-
-              if (cachedLines && cachedWidth === width && cachedRows === totalRows) return cachedLines;
-              cachedWidth = width;
-              cachedRows = totalRows;
-
-              const entries = [...activeReviewEntries.values()];
-              const entry = entries.length > 0 ? entries[entries.length - 1] : undefined;
-
-              const result = formatReviewInspectorLines({
-                width,
-                totalRows,
-                entry,
-                scrollOffset,
-                theme,
-                measureWidth: visibleWidth,
-                truncate: truncateToWidth,
-              });
-
-              currentMaxScroll = result.maxScroll;
-              scrollOffset = result.effectiveScroll;
-              cachedLines = result.lines;
-              return cachedLines;
-            },
-
-            handleInput(data: string): void {
-              if (
-                data === "\x1b" ||
-                data === "q" ||
-                data === "Q" ||
-                isInspectorToggleKey(data) ||
-                keybindings.matches(data, "tui.select.cancel")
-              ) {
-                done();
-                return;
-              }
-
-              if (data === "c" || data === "C") {
-                const count = abortAllActiveReviews(true);
-                if (targetCtx.hasUI && count > 0) {
-                  targetCtx.ui.notify(
-                    count === 1 ? "Cancelled active review." : `Cancelled ${count} active reviews.`,
-                    "info",
-                  );
-                }
-                done();
-                return;
-              }
-
-              if (data === "\x1b[A" || data === "k" || keybindings.matches(data, "tui.select.up")) {
-                scrollOffset = Math.max(0, scrollOffset - 1);
-                invalidate();
-                tui.requestRender();
-                return;
-              }
-              if (data === "\x1b[B" || data === "j" || keybindings.matches(data, "tui.select.down")) {
-                scrollOffset = Math.min(currentMaxScroll, scrollOffset + 1);
-                invalidate();
-                tui.requestRender();
-                return;
-              }
-              if (data === "\x1b[5~" || data === "\x02") {
-                scrollOffset = Math.max(0, scrollOffset - 10);
-                invalidate();
-                tui.requestRender();
-                return;
-              }
-              if (data === "\x1b[6~" || data === "\x06") {
-                scrollOffset = Math.min(currentMaxScroll, scrollOffset + 10);
-                invalidate();
-                tui.requestRender();
-                return;
-              }
-              if (data === "g") {
-                scrollOffset = 0;
-                invalidate();
-                tui.requestRender();
-                return;
-              }
-              if (data === "G") {
-                scrollOffset = currentMaxScroll;
-                invalidate();
-                tui.requestRender();
-                return;
-              }
-            },
-
-            invalidate,
-
-            dispose() {
-              if (activeInspectorDone === ownDone) activeInspectorDone = undefined;
-              if (activeInspectorUpdate === ownUpdate) activeInspectorUpdate = undefined;
-            },
-          };
+          activeInspectorDone = ownDone;
+          activeInspectorUpdate = ownUpdate;
+          return inspector;
         },
         {
           overlay: true,
@@ -450,7 +342,9 @@ export default function (pi: ExtensionAPI) {
     }));
     targetCtx.ui.setStatus(
       "reviewer",
-      formatReviewerStatusPill(targetCtx.ui.theme, configuredModel, activeReviewEntries.size, activeInfo),
+      !enabled && activeReviewEntries.size === 0
+        ? formatToggleStatus(targetCtx.ui.theme, "Reviewer", false)
+        : formatReviewerStatusPill(targetCtx.ui.theme, configuredModel, activeReviewEntries.size, activeInfo, configuredThinking),
     );
   }
 
@@ -510,8 +404,8 @@ export default function (pi: ExtensionAPI) {
     for (const entry of activeReviewEntries.values()) {
       if (markCancelledByUser) entry.cancelledByUser = true;
       entry.controller.abort();
+      activeInspectorUpdate?.(entry);
     }
-    activeInspectorUpdate?.();
     return count;
   }
 
@@ -599,15 +493,20 @@ export default function (pi: ExtensionAPI) {
         reviewSkill,
         cwd: params.cwd,
         model,
-        inheritsSessionModel,
-        thinkingLevel: inheritsSessionModel ? params.ctx.thinkingLevel : undefined,
+        // A configured level wins; otherwise a review on the session model follows the session level.
+        thinkingLevel: configuredThinking ?? (inheritsSessionModel ? params.ctx.thinkingLevel : undefined),
         agentDir: getAgentDir(),
         forwardedArgs,
         signal: controller.signal,
         onSpawn: (handle) => {
           entry.steer = handle.steer;
         },
+        onPartialMessage: (message) => {
+          entry.partialMessage = message;
+          activeInspectorUpdate?.(entry);
+        },
         onUpdate: (snapshot) => {
+          if (snapshot.usage.turns > entry.turns) entry.partialMessage = undefined;
           const prevResolved = entry.resolvedModel;
           entry.targetSummary = snapshot.targetSummary;
           entry.resolvedModel = snapshot.model;
@@ -623,19 +522,30 @@ export default function (pi: ExtensionAPI) {
           if (params.source === "command") {
             updateWidget(params.ctx);
           }
-          activeInspectorUpdate?.();
+          activeInspectorUpdate?.(entry);
           params.onUpdate?.(snapshot);
         },
       });
+      // The inspector keeps this entry while open, even after it leaves the active map.
+      entry.status = result.status;
+      entry.messages = result.messages;
+      entry.targetSummary = result.targetSummary;
+      entry.resolvedModel = result.model;
+      entry.errorMessage = result.errorMessage;
       return { result, cancelledByUser: entry.cancelledByUser };
+    } catch (error) {
+      entry.status = controller.signal.aborted ? "aborted" : "failed";
+      entry.errorMessage = error instanceof Error ? error.message : String(error);
+      throw error;
     } finally {
+      entry.partialMessage = undefined;
       activeReviewEntries.delete(id);
       if (params.signal) params.signal.removeEventListener("abort", onExternalAbort);
       updateStatus(params.ctx);
       if (params.source === "command") {
         updateWidget(params.ctx);
       }
-      activeInspectorUpdate?.();
+      activeInspectorUpdate?.(entry);
     }
   }
 
@@ -660,9 +570,10 @@ export default function (pi: ExtensionAPI) {
     rememberUiCtx(ctx);
     if (event.reason && event.reason !== "startup") {
       sessionGeneration += 1;
+      activeInspectorDone?.();
       abortAllActiveReviews(false);
     }
-    configuredModel = loadPersistedReviewerModel(defaultSettingsPath());
+    reloadReviewerConfig();
     latestModelRegistry = ctx.modelRegistry;
     updateStatus(ctx);
     updateWidget(ctx);
@@ -685,11 +596,11 @@ export default function (pi: ExtensionAPI) {
     for (const warning of settingWarnings(["reviewer"])) {
       if (ctx.hasUI) ctx.ui.notify(warning, "warning");
     }
-    // Follow `/review model` changes made from another Pi window.
+    // Follow toggle and model changes made from another Pi window.
     unwatchSettings?.();
     unwatchSettings = watchSettings(({ keys }) => {
       if (!keys.includes("reviewer")) return;
-      configuredModel = loadPersistedReviewerModel(defaultSettingsPath());
+      reloadReviewerConfig();
       updateStatus(ctx);
     });
   });
@@ -774,41 +685,13 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("review", {
-    description: "Launch a code reviewer subagent or configure the reviewer model",
-    getArgumentCompletions: (prefix) => {
-      const trimmedStart = prefix.trimStart();
-      const firstSpace = trimmedStart.search(/\s/);
-
-      if (firstSpace === -1) {
-        const lower = trimmedStart.toLowerCase();
-        const matches = COMMAND_COMPLETIONS.filter((item) => item.value.startsWith(lower));
-        return matches.length > 0 ? matches.map((item) => ({ ...item })) : null;
-      }
-
-      const cmd = trimmedStart.slice(0, firstSpace).toLowerCase();
-      const rest = trimmedStart.slice(firstSpace).trimStart();
-      if (cmd === "model") {
-        const lowerRest = rest.toLowerCase();
-        const items: Array<{ value: string; label: string; description?: string }> = [];
-        if ("clear".startsWith(lowerRest)) {
-          items.push({ value: "model clear", label: "clear", description: "Use the active session model" });
-        }
-        const registry = latestModelRegistry;
-        if (registry) {
-          const available = registry.getAvailable();
-          const pool = available.length > 0 ? available : registry.getAll();
-          for (const m of pool) {
-            const full = `${m.provider}/${m.id}`;
-            if (full.toLowerCase().startsWith(lowerRest) || m.id.toLowerCase().startsWith(lowerRest)) {
-              items.push({ value: `model ${full}`, label: full });
-            }
-          }
-        }
-        return items.length > 0 ? items.slice(0, 30) : null;
-      }
-
-      return null;
-    },
+    description: "Launch a review or configure Reviewer: on|off, model, status",
+    getArgumentCompletions: (prefix) => buildReviewCompletions(prefix, () => {
+      const registry = latestModelRegistry;
+      if (!registry) return [];
+      const available = registry.getAvailable();
+      return available.length > 0 ? available : registry.getAll();
+    }),
 
     handler: async (args, ctx) => {
       latestModelRegistry = ctx.modelRegistry;
@@ -835,21 +718,83 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
+      if (action.type === "toggle") {
+        try {
+          saveReviewerEnabled(defaultSettingsPath(), action.enabled);
+        } catch (error) {
+          ctx.ui.notify(`Failed to update Reviewer: ${error instanceof Error ? error.message : String(error)}`, "error");
+          return;
+        }
+        enabled = action.enabled;
+        updateStatus(ctx);
+        ctx.ui.notify(`Reviewer ${enabled ? "on" : "off"}.`, "info");
+        return;
+      }
+
       if (action.type === "status") {
         const { model, inheritsSessionModel } = resolveEffectiveModel(ctx);
         const skill = currentReviewSkill(skills);
+        const thinkingInfo = configuredThinking
+          ? `${configuredThinking} (persisted in settings.json)`
+          : inheritsSessionModel
+            ? "(session level)"
+            : "(model default)";
         const modelInfo = configuredModel
           ? `${configuredModel} (persisted in settings.json)`
           : model
             ? `${model} (inheriting active session model)`
             : "(no model configured)";
         const skillInfo = skill ? `${skill.name} (${skill.filePath})` : "none (using extensions/reviewer.md)";
-        ctx.ui.notify(`Reviewer model: ${modelInfo}\nReview skill: ${skillInfo}`, "info");
+        ctx.ui.notify(
+          `Reviewer: ${enabled ? "on" : "off"}\nReviewer model: ${modelInfo}\nReviewer thinking: ${thinkingInfo}\nReview skill: ${skillInfo}`,
+          "info",
+        );
         return;
       }
 
+      if (action.type === "thinking-invalid") {
+        ctx.ui.notify(action.error, "warning");
+        return;
+      }
+      // What an unset level means: a pinned model uses its own default, otherwise the session level.
+      const thinkingDefaultLabel = () => (configuredModel ? "model default" : "session level");
+      const applyThinkingSelection = (level: ThinkingLevelSetting | undefined) => {
+        try {
+          savePersistedReviewerThinking(defaultSettingsPath(), level);
+        } catch (error) {
+          ctx.ui.notify(
+            `Failed to save reviewer thinking: ${error instanceof Error ? error.message : String(error)}`,
+            "error",
+          );
+          return;
+        }
+        configuredThinking = level;
+        ctx.ui.notify(
+          level
+            ? `Reviewer thinking set to ${level} (persisted in settings.json).`
+            : `Reviewer thinking reset to ${thinkingDefaultLabel()}.`,
+          "info",
+        );
+      };
+      if (action.type === "thinking-set") {
+        applyThinkingSelection(action.level);
+        return;
+      }
+      if (action.type === "thinking-interactive") {
+        if (!ctx.hasUI) {
+          ctx.ui.notify(`Reviewer thinking: ${configuredThinking ?? thinkingDefaultLabel()}`, "info");
+          return;
+        }
+        const picked = await selectThinkingLevel(ctx, {
+          title: "Select reviewer thinking level",
+          current: configuredThinking,
+          clearLabel: thinkingDefaultLabel(),
+        });
+        if (picked.cancelled) return;
+        applyThinkingSelection(picked.level);
+        return;
+      }
       if (action.type === "model-clear") {
-        configuredModel = undefined;
         try {
           savePersistedReviewerModel(defaultSettingsPath(), undefined);
         } catch (error) {
@@ -859,13 +804,13 @@ export default function (pi: ExtensionAPI) {
           );
           return;
         }
+        configuredModel = undefined;
         updateStatus(ctx);
         ctx.ui.notify("Reviewer model cleared. Reviews will use the active session model.", "info");
         return;
       }
 
       const applyModelSelection = (spec: string | undefined, authConfigured: boolean) => {
-        configuredModel = spec;
         try {
           savePersistedReviewerModel(defaultSettingsPath(), spec);
         } catch (error) {
@@ -875,6 +820,7 @@ export default function (pi: ExtensionAPI) {
           );
           return;
         }
+        configuredModel = spec;
         updateStatus(ctx);
         if (!spec) {
           ctx.ui.notify("Reviewer model reset to active session model.", "info");
@@ -921,6 +867,10 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
+      if (!enabled) {
+        ctx.ui.notify(REVIEWER_DISABLED, "warning");
+        return;
+      }
       let target: string;
       if (action.type === "interactive") {
         if (!ctx.hasUI) {
@@ -948,6 +898,11 @@ export default function (pi: ExtensionAPI) {
         target = action.target;
       }
 
+      // The settings watcher can run while the interactive picker is open.
+      if (!enabled) {
+        ctx.ui.notify(REVIEWER_DISABLED, "warning");
+        return;
+      }
       const launchGeneration = sessionGeneration;
       const reviewTask = (async () => {
         let result: ReviewRunResult;
@@ -1055,6 +1010,12 @@ export default function (pi: ExtensionAPI) {
         };
       }
 
+      if (!enabled) {
+        return {
+          content: [{ type: "text", text: REVIEWER_DISABLED }],
+          details: { isError: true },
+        };
+      }
       const effectiveCwd = resolve(ctx.cwd, params.cwd ?? ".");
       const requestedTarget = params.target;
 

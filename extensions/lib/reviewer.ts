@@ -9,6 +9,8 @@ export {
   type ModelCandidate,
   type ResolveModelResult,
 } from "./model-list.ts";
+import type { ModelCandidate } from "./model-list.ts";
+import { isThinkingLevel, parseThinkingLevelArg, THINKING_LEVELS, thinkingLevelCompletions, type ThinkingLevelSetting } from "./thinking.ts";
 import { mutateSettings, readSettings, registerSettingValidator } from "./settings.ts";
 
 export const REVIEWER_SUBAGENT_ENV = "PI_REVIEWER_SUBAGENT";
@@ -25,10 +27,14 @@ export interface SkillSummary {
 export type ReviewCommandAction =
   | { type: "interactive" }
   | { type: "status" }
+  | { type: "toggle"; enabled: boolean }
   | { type: "help" }
   | { type: "model-interactive" }
   | { type: "model-clear" }
   | { type: "model-set"; spec: string }
+  | { type: "thinking-interactive" }
+  | { type: "thinking-set"; level: ThinkingLevelSetting | undefined }
+  | { type: "thinking-invalid"; error: string }
   | { type: "cancel" }
   | { type: "view" }
   | { type: "review"; target: string };
@@ -45,6 +51,7 @@ export interface ReviewUsage {
 
 export interface ReviewMessagePart {
   type: string;
+  id?: string;
   text?: string;
   name?: string;
   arguments?: Record<string, unknown>;
@@ -52,6 +59,9 @@ export interface ReviewMessagePart {
 
 export interface ReviewMessage {
   role: "user" | "assistant" | "toolResult";
+  toolCallId?: string;
+  toolName?: string;
+  isError?: boolean;
   content: ReviewMessagePart[];
   model?: string;
   provider?: string;
@@ -129,12 +139,13 @@ export interface RunReviewSubagentOptions {
   reviewSkill?: SkillSummary;
   cwd: string;
   model?: string;
-  inheritsSessionModel?: boolean;
   thinkingLevel?: string;
   agentDir?: string;
   forwardedArgs?: string[];
   signal?: AbortSignal;
   onUpdate?: (result: ReviewRunResult) => void;
+  /** Visible assistant text only; not committed to review results or usage. */
+  onPartialMessage?: (message: ReviewMessage) => void;
   piCommand?: { command: string; args: string[] };
   env?: NodeJS.ProcessEnv;
   postExitCloseGraceMs?: number;
@@ -151,63 +162,74 @@ export interface ReviewSteerHandle {
   steer(text: string): boolean;
 }
 
-export function loadPersistedReviewerModel(settingsFilePath: string): string | undefined {
-  const value = readSettings(settingsFilePath).reviewer;
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    return trimmed || undefined;
-  }
+function normalizeReviewerSetting(value: unknown): Record<string, unknown> {
+  if (typeof value === "string" && value.trim()) return { model: value.trim() };
   if (value && typeof value === "object" && !Array.isArray(value)) {
-    const model = (value as { model?: unknown }).model;
-    if (typeof model === "string") {
-      const trimmed = model.trim();
-      return trimmed || undefined;
-    }
+    return { ...(value as Record<string, unknown>) };
   }
-  return undefined;
+  return {};
 }
 
-/**
- * A malformed `reviewer` value falls back to the session model instead of
- * stopping Pi; the extension reports it once per session via `settingWarnings`.
- */
+export function loadReviewerConfig(settingsFilePath: string): {
+  enabled: boolean;
+  model: string | undefined;
+  thinking: ThinkingLevelSetting | undefined;
+} {
+  const { enabled, model, thinking } = normalizeReviewerSetting(readSettings(settingsFilePath).reviewer);
+  return {
+    enabled: enabled !== false,
+    model: typeof model === "string" ? model.trim() || undefined : undefined,
+    thinking: isThinkingLevel(thinking) ? thinking : undefined,
+  };
+}
+
+export function loadPersistedReviewerModel(settingsFilePath: string): string | undefined {
+  return loadReviewerConfig(settingsFilePath).model;
+}
+
+/** Report malformed reviewer settings without preventing Pi from starting. */
 registerSettingValidator("reviewer", (value) => {
   if (typeof value === "string") return value.trim() ? undefined : 'must be a "provider/model" string';
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return 'must be a "provider/model" string or an object such as { "model": "provider/model" }';
+    return 'must be a "provider/model" string or a settings object';
   }
-  const model = (value as Record<string, unknown>).model;
+  const { enabled, model } = value as Record<string, unknown>;
+  if (enabled !== undefined && typeof enabled !== "boolean") return '"enabled" must be a boolean';
   if (model !== undefined && (typeof model !== "string" || !model.trim())) {
     return '"model" must be a "provider/model" string';
+  }
+  const { thinking } = value as Record<string, unknown>;
+  if (thinking !== undefined && !isThinkingLevel(thinking)) {
+    return `"thinking" must be one of ${THINKING_LEVELS.join(", ")}`;
   }
   return undefined;
 });
 
-/**
- * Persist (or clear, with `undefined`) the reviewer model under `reviewer`.
- * Throws on failure so the command handler can show the error; the write itself
- * is atomic and serialized against other Pi sessions by the settings store.
- */
-export function savePersistedReviewerModel(settingsFilePath: string, model: string | undefined): void {
-  const trimmed = model?.trim();
+/** Update only the requested field, atomically preserving concurrent settings changes. */
+function saveReviewerSetting(
+  settingsFilePath: string,
+  key: "model" | "enabled" | "thinking",
+  value: string | boolean | undefined,
+): void {
   const result = mutateSettings((current) => {
-    const existing =
-      current.reviewer && typeof current.reviewer === "object" && !Array.isArray(current.reviewer)
-        ? { ...(current.reviewer as Record<string, unknown>) }
-        : {};
-
-    if (trimmed) {
-      existing.model = trimmed;
-      return { reviewer: existing };
-    }
-    if (current.reviewer && typeof current.reviewer === "object" && !Array.isArray(current.reviewer)) {
-      delete existing.model;
-      return { reviewer: Object.keys(existing).length === 0 ? undefined : existing };
-    }
-    return { reviewer: undefined };
+    const existing = normalizeReviewerSetting(current.reviewer);
+    if (value === undefined) delete existing[key];
+    else existing[key] = value;
+    return { reviewer: Object.keys(existing).length === 0 ? undefined : existing };
   }, { path: settingsFilePath });
-
   if (!result.ok) throw new Error(result.error);
+}
+
+export function savePersistedReviewerModel(settingsFilePath: string, model: string | undefined): void {
+  saveReviewerSetting(settingsFilePath, "model", model?.trim() || undefined);
+}
+
+export function savePersistedReviewerThinking(settingsFilePath: string, level: ThinkingLevelSetting | undefined): void {
+  saveReviewerSetting(settingsFilePath, "thinking", level);
+}
+
+export function saveReviewerEnabled(settingsFilePath: string, enabled: boolean): void {
+  saveReviewerSetting(settingsFilePath, "enabled", enabled);
 }
 
 export function shortModelLabel(modelSpec: string | undefined): string {
@@ -358,6 +380,53 @@ export function formatSkillBlock(skill: SkillSummary): string | undefined {
   }
 }
 
+const COMMAND_COMPLETIONS = [
+  { value: "staged", label: "staged", description: "Review staged git changes" },
+  { value: "unstaged", label: "unstaged", description: "Review unstaged working tree changes" },
+  { value: "uncommitted", label: "uncommitted", description: "Review all uncommitted changes" },
+  { value: "diff", label: "diff", description: "Review all uncommitted changes" },
+  { value: "pr", label: "pr", description: "Review a pull request (current branch or PR #/URL)" },
+  { value: "branch", label: "branch", description: "Review current branch diff against base branch" },
+  { value: "commit", label: "commit", description: "Review a commit or commit range" },
+  { value: "on", label: "on", description: "Enable new reviews" },
+  { value: "off", label: "off", description: "Disable new reviews" },
+  { value: "model", label: "model", description: "Configure or view the reviewer model" },
+  { value: "thinking", label: "thinking", description: "Set the reviewer thinking level" },
+  { value: "view", label: "view", description: "Open review inspector overlay (Ctrl+R / Cmd+R)" },
+  { value: "cancel", label: "cancel", description: "Cancel active background review(s)" },
+  { value: "status", label: "status", description: "Show reviewer state, model, and active review skill" },
+  { value: "help", label: "help", description: "Show /review usage" },
+] as const;
+
+export function buildReviewCompletions(prefix: string, getModels: () => readonly ModelCandidate[]) {
+  const trimmedStart = prefix.trimStart();
+  const firstSpace = trimmedStart.search(/\s/);
+  const command = (firstSpace < 0 ? trimmedStart : trimmedStart.slice(0, firstSpace)).toLowerCase();
+  if (command === "thinking") {
+    const rest = firstSpace < 0 ? "" : trimmedStart.slice(firstSpace).trimStart();
+    const items = thinkingLevelCompletions(rest, "thinking ");
+    return items.length > 0 ? items : null;
+  }
+  if (command === "model") {
+    const rest = firstSpace < 0 ? "" : trimmedStart.slice(firstSpace).trimStart().toLowerCase();
+    const items: Array<{ value: string; label: string; description?: string }> = [];
+    if ("clear".startsWith(rest)) {
+      items.push({ value: "model clear", label: "clear", description: "Use the active session model" });
+    }
+    for (const { provider, id } of getModels()) {
+      const full = `${provider}/${id}`;
+      if (full.toLowerCase().startsWith(rest) || id.toLowerCase().startsWith(rest)) {
+        items.push({ value: `model ${full}`, label: full });
+        if (items.length >= 30) break;
+      }
+    }
+    return items.length > 0 ? items : null;
+  }
+  if (firstSpace >= 0) return null;
+  const matches = COMMAND_COMPLETIONS.filter((item) => item.value.startsWith(command));
+  return matches.length > 0 ? matches.map((item) => ({ ...item })) : null;
+}
+
 export function parseReviewCommand(rawArgs: string): ReviewCommandAction {
   const trimmed = rawArgs.trim();
   if (!trimmed) return { type: "interactive" };
@@ -366,6 +435,9 @@ export function parseReviewCommand(rawArgs: string): ReviewCommandAction {
   const first = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase();
   const rest = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx).trim();
 
+  if ((first === "on" || first === "off") && !rest) {
+    return { type: "toggle", enabled: first === "on" };
+  }
   if (first === "status" && !rest) {
     return { type: "status" };
   }
@@ -377,6 +449,12 @@ export function parseReviewCommand(rawArgs: string): ReviewCommandAction {
   }
   if ((first === "view" || first === "inspect") && !rest) {
     return { type: "view" };
+  }
+  if (first === "thinking") {
+    if (!rest) return { type: "thinking-interactive" };
+    const parsed = parseThinkingLevelArg(rest);
+    // Reject bad levels here instead of treating them as a review target.
+    return parsed.ok ? { type: "thinking-set", level: parsed.level } : { type: "thinking-invalid", error: parsed.error };
   }
   if (first === "model") {
     if (!rest) return { type: "model-interactive" };
@@ -719,7 +797,7 @@ export async function runReviewSubagent(options: RunReviewSubagentOptions): Prom
   if (options.model) {
     args.push("--model", options.model);
   }
-  if (options.inheritsSessionModel && options.thinkingLevel) {
+  if (options.thinkingLevel) {
     args.push("--thinking", options.thinkingLevel);
   }
 
@@ -769,18 +847,47 @@ export async function runReviewSubagent(options: RunReviewSubagentOptions): Prom
         const useDetachedGroup = process.platform !== "win32";
         const postExitGraceMs = options.postExitCloseGraceMs ?? 500;
 
+        const partialText = new Map<number, string>();
         const processLine = (line: string) => {
           if (!line.trim()) return;
-          let event: { type?: string; message?: ReviewMessage };
+          let event: {
+            type?: string;
+            message?: ReviewMessage;
+            assistantMessageEvent?: { type: string; contentIndex: number; delta?: string; content?: string };
+          };
           try {
-            event = JSON.parse(line) as { type?: string; message?: ReviewMessage };
+            event = JSON.parse(line);
           } catch {
+            return;
+          }
+          if (event.type === "message_update") {
+            if (!options.onPartialMessage) return;
+            // Current Pi JSON sends text deltas without a message snapshot. Older releases
+            // include the accumulated message, which can be passed through as visible text.
+            if (event.message?.role === "assistant") {
+              const content = event.message.content.filter((part) => part.type === "text" && part.text);
+              if (content.length) options.onPartialMessage({ role: "assistant", content });
+              return;
+            }
+            const update = event.assistantMessageEvent;
+            if (!update || !Number.isInteger(update.contentIndex) || update.contentIndex < 0) return;
+            const previous = partialText.get(update.contentIndex) ?? "";
+            const next = update.type === "text_delta" && typeof update.delta === "string" ? previous + update.delta
+              : update.type === "text_end" && typeof update.content === "string" ? update.content
+              : previous;
+            if (next !== previous) {
+              partialText.set(update.contentIndex, next);
+              const content = [...partialText.entries()].sort(([a], [b]) => a - b)
+                .map(([, text]) => ({ type: "text", text }));
+              options.onPartialMessage({ role: "assistant", content });
+            }
             return;
           }
           if (!event.message) return;
           const msg = event.message;
 
           if (event.type === "message_start") {
+            if (msg.role === "assistant") partialText.clear();
             if (msg.role === "assistant" && msg.model) {
               const resolved = msg.provider ? `${msg.provider}/${msg.model}` : msg.model;
               if (resolved !== currentResult.model) {
@@ -797,6 +904,7 @@ export async function runReviewSubagent(options: RunReviewSubagentOptions): Prom
 
           currentResult.messages.push(msg);
           if (msg.role === "assistant") {
+            partialText.clear();
             currentResult.usage.turns += 1;
             currentResult.usage.input += msg.usage?.input ?? 0;
             currentResult.usage.output += msg.usage?.output ?? 0;
@@ -986,82 +1094,6 @@ export function isInspectorToggleKey(data: string): boolean {
   );
 }
 
-export interface ReviewInspectorEntryLike {
-  targetSummary: string;
-  turns: number;
-  requestedModel?: string;
-  resolvedModel?: string;
-  isRouterModel?: boolean;
-  skillName?: string;
-  activity?: string;
-  outputText?: string;
-  messages?: readonly ReviewMessage[];
-  status?: ReviewStatus;
-}
-
-function stripAnsi(text: string): string {
-  return text.replace(/\x1b\[[0-9;]*m/g, "");
-}
-
-function defaultVisibleWidth(text: string): number {
-  return stripAnsi(text).length;
-}
-
-function ansiAwareTruncate(text: string, maxWidth: number): string {
-  if (maxWidth <= 0) return "";
-  let visibleCount = 0;
-  let result = "";
-  const re = /(\x1b\[[0-9;]*m)|([^\x1b]+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(text)) !== null) {
-    if (match[1]) {
-      result += match[1];
-    } else if (match[2]) {
-      const chars = match[2];
-      for (const ch of chars) {
-        if (visibleCount >= maxWidth) {
-          result += "\x1b[0m";
-          return result;
-        }
-        result += ch;
-        visibleCount++;
-      }
-    }
-  }
-  return result;
-}
-
-export function wrapInspectorText(text: string, maxWidth: number): string[] {
-  const safeWidth = Math.max(1, maxWidth);
-  const sanitized = stripAnsi(text)
-    .replace(/\r\n?/g, "\n")
-    .replace(/\t/g, "  ");
-  const result: string[] = [];
-  for (const line of sanitized.split("\n")) {
-    if (line.length <= safeWidth) {
-      result.push(line);
-      continue;
-    }
-    for (let i = 0; i < line.length; i += safeWidth) {
-      result.push(line.slice(i, i + safeWidth));
-    }
-  }
-  return result;
-}
-
-export interface FormatReviewInspectorLinesOptions {
-  width: number;
-  totalRows: number;
-  entry?: ReviewInspectorEntryLike;
-  scrollOffset: number;
-  theme?: {
-    fg: (color: string, text: string) => string;
-    bold: (text: string) => string;
-  };
-  measureWidth?: (text: string) => number;
-  truncate?: (text: string, maxWidth: number) => string;
-}
-
 export function formatInspectorToolCall(name: string, args: Record<string, unknown> = {}): string {
   if (name === "bash" && typeof args.command === "string") {
     const cmd = args.command.replace(/\s+/g, " ").trim();
@@ -1098,11 +1130,11 @@ export function formatInspectorToolCall(name: string, args: Record<string, unkno
   }
 }
 
-export function formatInspectorToolResult(parts: ReviewMessagePart[]): string {
+export function formatInspectorToolResult(parts: ReviewMessagePart[], isError?: boolean): string {
   const textPart = parts.find((p) => p.type === "text" && typeof p.text === "string" && p.text.trim().length > 0);
-  if (!textPart || !textPart.text) return "✔ ok";
+  if (!textPart || !textPart.text) return isError ? "✖ error" : "✔ ok";
   const raw = textPart.text.trim();
-  const isErr = /^(error|failed|exception)\b/i.test(raw);
+  const isErr = isError ?? /^(error|failed|exception)\b/i.test(raw);
   const icon = isErr ? "✖" : "✔";
   const lines = raw.split("\n");
   if (lines.length > 1) {
@@ -1110,203 +1142,4 @@ export function formatInspectorToolResult(parts: ReviewMessagePart[]): string {
   }
   if (raw.length > 60) return `${icon} ${raw.slice(0, 60)}…`;
   return `${icon} ${raw || (isErr ? "error" : "ok")}`;
-}
-
-export function buildInspectorTimeline(entry: ReviewInspectorEntryLike): string[] {
-  const lines: string[] = [];
-  const messages = entry.messages ?? [];
-  let toolIndex = 1;
-
-  let lastAssistantIndex = -1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === "assistant") {
-      lastAssistantIndex = i;
-      break;
-    }
-  }
-
-  if (messages.length > 0) {
-    for (let i = 0; i < messages.length; i++) {
-      const msg = messages[i];
-      if (msg.role === "assistant") {
-        const isLastAssistantMessage = i === lastAssistantIndex;
-        const toolCalls = msg.content.filter((p) => p.type === "toolCall");
-        const textParts = msg.content.filter(
-          (p) => p.type === "text" && typeof p.text === "string" && p.text.trim(),
-        );
-
-        if (textParts.length > 0 && (!isLastAssistantMessage || toolCalls.length > 0)) {
-          for (const tp of textParts) {
-            lines.push(`💭 ${tp.text!.trim()}`);
-            lines.push("");
-          }
-        }
-
-        for (const tc of toolCalls) {
-          const desc = formatInspectorToolCall(tc.name || "tool", tc.arguments ?? {});
-          lines.push(`⚙ [${toolIndex++}] ${desc}`);
-        }
-      } else if (msg.role === "toolResult") {
-        const res = formatInspectorToolResult(msg.content);
-        lines.push(`    ↳ ${res}`);
-        lines.push("");
-      }
-    }
-  } else if (entry.activity) {
-    lines.push(`⚙ [1] ${entry.activity}`);
-    lines.push("");
-  }
-
-  // Active status indicator if still running
-  if (entry.status !== "completed" && entry.status !== "failed" && entry.status !== "aborted") {
-    lines.push("◉ (reviewer subagent running...)");
-    lines.push("");
-  }
-
-  // Final review findings / response if available
-  const lastAssistantMsg = lastAssistantIndex !== -1 ? messages[lastAssistantIndex] : undefined;
-  const lastAssistantHasToolCalls = lastAssistantMsg
-    ? lastAssistantMsg.content.some((p) => p.type === "toolCall")
-    : false;
-  const lastAssistantHasText = lastAssistantMsg
-    ? lastAssistantMsg.content.some(
-        (p) => p.type === "text" && typeof p.text === "string" && p.text.trim().length > 0,
-      )
-    : false;
-
-  const finalOutput =
-    lastAssistantMsg && !lastAssistantHasToolCalls && lastAssistantHasText
-      ? getFinalAssistantOutput(messages)
-      : entry.status === "completed" && !lastAssistantHasToolCalls
-        ? entry.outputText || getFinalAssistantOutput(messages)
-        : messages.length === 0
-          ? entry.outputText
-          : undefined;
-
-  if (finalOutput && finalOutput.trim()) {
-    lines.push("┄┄ Review Findings ┄┄");
-    lines.push("");
-    for (const line of finalOutput.trim().split("\n")) {
-      lines.push(line);
-    }
-    lines.push("");
-  }
-
-  if (entry.status === "completed") {
-    lines.push("✓ Review completed");
-  } else if (entry.status === "failed") {
-    lines.push("✗ Review failed");
-  } else if (entry.status === "aborted") {
-    lines.push("⏹ Review aborted");
-  }
-
-  return lines;
-}
-
-export function formatReviewInspectorLines(options: FormatReviewInspectorLinesOptions): {
-  lines: string[];
-  maxScroll: number;
-  effectiveScroll: number;
-} {
-  const width = Math.max(1, options.width);
-  const totalRows = Math.max(6, options.totalRows);
-  const measure = options.measureWidth ?? defaultVisibleWidth;
-  const truncate = options.truncate ?? ansiAwareTruncate;
-
-  const t = options.theme ?? {
-    fg: (_color: string, text: string) => text,
-    bold: (text: string) => text,
-  };
-
-  const innerWidth = Math.max(0, width - 2);
-
-  const padInside = (content: string, targetWidth: number): string => {
-    if (targetWidth <= 0) return "";
-    const vLen = measure(content);
-    if (vLen >= targetWidth) return truncate(content, targetWidth);
-    return content + " ".repeat(targetWidth - vLen);
-  };
-
-  if (!options.entry) {
-    const emptyLines: string[] = [];
-    const headerTitle = " Reviewer Inspector ";
-    const truncHeader = truncate(headerTitle, Math.max(0, width - 4));
-    const topFill = Math.max(0, width - 3 - measure(truncHeader));
-    emptyLines.push(t.fg("toolTitle", t.bold("┌─")) + t.fg("toolTitle", t.bold(truncHeader)) + t.fg("toolTitle", t.bold("─".repeat(topFill) + "┐")));
-
-    const msg = " No active reviews running. ";
-    emptyLines.push(`│${padInside(t.fg("muted", msg), innerWidth)}│`);
-
-    while (emptyLines.length < totalRows - 1) {
-      emptyLines.push(`│${" ".repeat(innerWidth)}│`);
-    }
-
-    const footer = ` [${t.fg("accent", "Esc")} / ${t.fg("accent", "q")} / ${t.fg("accent", "Ctrl+R")}] Close `;
-    const truncFooter = truncate(footer, Math.max(0, width - 4));
-    const bottomFill = Math.max(0, width - 3 - measure(truncFooter));
-    emptyLines.push(t.fg("dim", "└─") + truncFooter + t.fg("dim", "─".repeat(bottomFill) + "┘"));
-
-    return {
-      lines: emptyLines.map((l) => truncate(l, width)),
-      maxScroll: 0,
-      effectiveScroll: 0,
-    };
-  }
-
-  const entry = options.entry;
-  const safeTargetSummary = stripAnsi(entry.targetSummary).replace(/[\r\n\t]+/g, " ").trim();
-  const modelDisplay = formatReviewModelDisplay(
-    entry.requestedModel,
-    entry.resolvedModel,
-    entry.isRouterModel,
-  );
-
-  const lines: string[] = [];
-
-  // 1. Top border
-  const header = ` Reviewer Inspector: ${safeTargetSummary} · turn ${entry.turns} (${modelDisplay}${entry.skillName ? ` · ${entry.skillName}` : ""}) `;
-  const truncHeader = truncate(header, Math.max(0, width - 4));
-  const topFill = Math.max(0, width - 3 - measure(truncHeader));
-  lines.push(t.fg("toolTitle", t.bold("┌─")) + t.fg("toolTitle", t.bold(truncHeader)) + t.fg("toolTitle", t.bold("─".repeat(topFill) + "┐")));
-
-  // 2. Adaptive controls bar
-  let controlsText: string;
-  if (innerWidth >= 78) {
-    controlsText = ` Controls: ${t.fg("accent", "Esc")}/${t.fg("accent", "q")}/${t.fg("accent", "Ctrl+R")} Close  ·  ${t.fg("accent", "↑/↓")}/${t.fg("accent", "j/k")}/${t.fg("accent", "PgUp/PgDn")} Scroll  ·  ${t.fg("error", "c")} Cancel `;
-  } else if (innerWidth >= 50) {
-    controlsText = ` Controls: ${t.fg("accent", "Esc")}/${t.fg("accent", "q")} Close  ·  ${t.fg("accent", "↑/↓")} Scroll  ·  ${t.fg("error", "c")} Cancel `;
-  } else {
-    controlsText = ` ${t.fg("accent", "Esc")} Close  ·  ${t.fg("accent", "↑/↓")} Scroll  ·  ${t.fg("error", "c")} Cancel `;
-  }
-  lines.push(`│${padInside(controlsText, innerWidth)}│`);
-
-  // 3. Divider
-  lines.push(t.fg("dim", "├" + "─".repeat(innerWidth) + "┤"));
-
-  // 4. Unified Timeline (Tool calls in progress, thoughts, final findings)
-  const timelineRaw = buildInspectorTimeline(entry).join("\n");
-  const wrappedLines = wrapInspectorText(timelineRaw, Math.max(1, innerWidth - 2));
-
-  const overheadRows = 4; // header (1) + controls (1) + divider (1) + footer (1)
-  const viewHeight = Math.max(1, totalRows - overheadRows);
-  const maxScroll = Math.max(0, wrappedLines.length - viewHeight);
-  const effectiveScroll = Math.max(0, Math.min(Math.max(0, options.scrollOffset), maxScroll));
-
-  for (let i = 0; i < viewHeight; i++) {
-    const rawLine = wrappedLines[effectiveScroll + i] ?? "";
-    const formatted = `  ${rawLine}`;
-    lines.push(`│${padInside(formatted, innerWidth)}│`);
-  }
-
-  // 5. Footer
-  const scrollPct = maxScroll > 0 ? ` [Scroll: ${Math.round((effectiveScroll / maxScroll) * 100)}%] ` : " [Live] ";
-  const truncScrollPct = truncate(scrollPct, Math.max(0, width - 4));
-  const footerFill = Math.max(0, width - 3 - measure(truncScrollPct));
-  lines.push(t.fg("dim", "└─") + truncScrollPct + t.fg("dim", "─".repeat(footerFill) + "┘"));
-
-  return {
-    lines: lines.map((l) => truncate(l, width)),
-    maxScroll,
-    effectiveScroll,
-  };
 }

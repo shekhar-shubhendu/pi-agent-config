@@ -164,6 +164,9 @@ function litellmRetryDelays(retry: RetrySettings | undefined): number[] {
   });
 }
 
+function hasApiKey(config: LiteLlmConfig): boolean {
+  return Boolean(process.env[config.apiKeyEnv]?.trim());
+}
 async function fetchModels(config: LiteLlmConfig, signal?: AbortSignal, retryDelays?: readonly number[]): Promise<ChatModel[]> {
   return fetchLiteLlmModels(config.baseUrl, process.env[config.apiKeyEnv], signal, undefined, retryDelays);
 }
@@ -217,16 +220,20 @@ function providerConfig(config: LiteLlmConfig, models: ChatModel[], refresh: (si
       report(target.id, picked.reason);
       return api.streamSimple({ ...model, ...target, api: "openai-completions" }, context, options);
     }, undefined, options?.signal) }),
-    refreshModels: async (context) => {
-      if (context.allowNetwork && !context.signal.aborted) {
-        try {
-          catalog = await refresh(context.signal);
-        } catch {
-          return modelList(); // Preserve the cached catalog on a network failure.
+    // Pi resolves the provider API key before calling this hook. Leave it
+    // unregistered without a key so /model can use the static cached catalog.
+    ...(hasApiKey(config) && {
+      refreshModels: async (context) => {
+        if (context.allowNetwork && !context.signal.aborted) {
+          try {
+            catalog = await refresh(context.signal);
+          } catch {
+            return modelList(); // Preserve the cached catalog on a network failure.
+          }
         }
-      }
-      return modelList();
-    },
+        return modelList();
+      },
+    }),
   };
 }
 
@@ -298,7 +305,7 @@ export default function (pi: ExtensionAPI) {
       await restorePersistedModel(ctx);
     }
     showSelection(ctx);
-    if (!config || models.length > 0) return;
+    if (!config || !hasApiKey(config) || models.length > 0) return;
     void refresh()
       .then(() => register())
       .then(() => restorePersistedModel(ctx))

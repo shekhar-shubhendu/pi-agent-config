@@ -230,6 +230,62 @@ test('Pi CLI /litellm refresh and /litellm models images detect image-capable mo
   assert.match(listResult.stdout, /txt-model\s+.*\bno\s+no\b/);
 });
 
+test('Pi catalog refresh keeps cached LiteLLM models without a key and explicit refresh still reports errors', { timeout: 15000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pi-litellm-missing-key-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  let requests = 0;
+  const server = createServer((_req, res) => {
+    requests += 1;
+    res.writeHead(401);
+    res.end('API key required');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const baseUrl = `http://127.0.0.1:${address.port}/v1`;
+  const apiKeyEnv = 'PI_TEST_LITELLM_MISSING_KEY';
+  await writeFile(join(dir, 'litellm.json'), JSON.stringify({ baseUrl, apiKeyEnv }));
+  await writeFile(join(dir, 'litellm-models.json'), JSON.stringify({
+    version: 1, provider: 'litellm', baseUrl, fetchedAt: new Date().toISOString(),
+    models: [normalizeModel({ id: 'cached-model' })],
+  }));
+  const probe = join(dir, 'catalog-probe.ts');
+  await writeFile(probe, `
+    export default (pi) => {
+      pi.registerCommand('catalog-probe', {
+        description: 'Exercise the same catalog refresh used by /model',
+        async handler(_args, ctx) {
+          const { errors } = await ctx.modelRegistry.refresh({ providers: ['litellm'], allowNetwork: true });
+          ctx.ui.notify(JSON.stringify({
+            cached: !!ctx.modelRegistry.find('litellm', 'cached-model'),
+            error: errors.get('litellm')?.message ?? null,
+          }));
+        },
+      });
+    };
+  `);
+  const extension = fileURLToPath(new URL('../extensions/litellm.ts', import.meta.url));
+  const env = { ...process.env };
+  delete env[apiKeyEnv];
+  const rpc = spawn('pi', ['--agent-dir', dir, '-ne', '-e', extension, '-e', probe, '-ns', '--no-session', '--mode', 'rpc'], { cwd: dir, env });
+  t.after(() => rpc.kill());
+  const lines = createInterface({ input: rpc.stdout })[Symbol.asyncIterator]();
+  async function notifyFor(command: string): Promise<string> {
+    rpc.stdin.write(JSON.stringify({ type: 'prompt', message: command }) + '\n');
+    for (;;) {
+      const line = await lines.next();
+      assert.ok(!line.done, 'Pi exited before the expected UI event');
+      const event = JSON.parse(line.value);
+      if (event.method === 'notify' && typeof event.message === 'string') return event.message;
+    }
+  }
+  assert.deepEqual(JSON.parse(await notifyFor('/catalog-probe')), { cached: true, error: null });
+  assert.equal(requests, 0, 'automatic refresh must not contact the gateway without a key');
+  assert.match(await notifyFor('/litellm refresh'), /LiteLLM refresh failed:.*401/);
+  assert.ok(requests > 0, 'explicit refresh must still contact the gateway');
+});
+
 test('fetchLiteLlmModels rejects cleanly on abort without unhandled rejections from optional metadata calls', async () => {
   const controller = new AbortController();
   let aborted = false;

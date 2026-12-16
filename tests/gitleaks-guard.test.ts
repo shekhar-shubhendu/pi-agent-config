@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { withoutGeneratedFields } from '../extensions/lib/gitleaks-payload.ts';
 import { stripAnsi } from '../extensions/lib/status-ui.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -17,6 +18,11 @@ test('Gitleaks guard blocks a prompt containing a detected secret', { timeout: 3
   const fakeGitleaks = join(dir, 'fake-gitleaks');
   await writeFile(fakeGitleaks, `#!/bin/sh
 input=$(cat)
+# While the flag file exists, report a secret for every scanned provider payload.
+if [ -f "${dir}/payload-flag" ] && case "$input" in *'"stream":true'*) true;; *) false;; esac; then
+  printf '[{"RuleID":"fake-secret","Description":"test secret"}]'
+  exit 0
+fi
 case "$input" in
   *BLOCKME*) printf '[{"RuleID":"fake-secret","Description":"test secret"}]' ;;
   *) printf '[]' ;;
@@ -105,4 +111,24 @@ esac
   send({ type: 'prompt', message: 'please process BLOCKME now' });
   await delay(800);
   assert.equal(requests.length, 1, 'a blocked prompt must not reach the provider');
+
+  // A secret that only shows up in the assembled provider payload (here: any
+  // payload, once the flag file exists) must stop the request before it is sent.
+  await writeFile(join(dir, 'payload-flag'), '');
+  send({ type: 'prompt', message: 'clean request' });
+  await until((event) => event.type === 'agent_end');
+  assert.equal(requests.length, 1, 'a blocked provider request must not reach the provider');
+});
+
+test('session id in prompt_cache_key is not reported as a secret', { timeout: 30000 }, async (t) => {
+  const gitleaks = process.env.GITLEAKS_PATH?.trim() || 'gitleaks';
+  if (spawnSync(gitleaks, ['version']).error) return t.skip('gitleaks is not installed');
+
+  const payload = { model: 'm', stream: true, prompt_cache_key: '01a27ab6-52b5-7002-8cda-9b21dad87cb8' };
+  const scan = (value: unknown) => spawnSync(gitleaks, ['detect', '--pipe', '--no-banner', '--report-format', 'json', '--report-path', '-', '--exit-code', '0', '--log-level', 'error'], { input: JSON.stringify(value), encoding: 'utf8' });
+  const count = (result: ReturnType<typeof scan>) => JSON.parse(result.stdout || '[]').length;
+
+  assert.equal(count(scan(payload)), 1, 'gitleaks flags the raw payload');
+  assert.equal(count(scan(withoutGeneratedFields(payload))), 0);
+  assert.deepEqual(Object.keys(payload), ['model', 'stream', 'prompt_cache_key'], 'the original payload is not mutated');
 });
