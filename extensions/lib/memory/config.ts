@@ -114,3 +114,17 @@ export function setMemorySetting(paths: SettingsPaths, scope: "global" | "projec
   }, { path: paths[scope] });
   if (!result.ok) throw new Error(result.error);
 }
+
+export function setMemoryLearnerModel(paths: SettingsPaths, model: string | undefined) {
+  const result = mutateSettings((settings) => {
+    const memory = { ...object(settings.memory, "Memory settings") };
+    const learner = { ...object(memory.learner, "Memory learner settings") };
+    if (model === undefined) delete learner.model;
+    else learner.model = model;
+    if (Object.keys(learner).length) memory.learner = learner;
+    else delete memory.learner;
+    parseMemorySettings(memory, undefined);
+    return { memory: Object.keys(memory).length ? memory : undefined };
+  }, { path: paths.global });
+  if (!result.ok) throw new Error(result.error);
+}

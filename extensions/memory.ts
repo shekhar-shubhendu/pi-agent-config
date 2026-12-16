@@ -4,16 +4,18 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil
 import { Type } from "typebox";
 import { REVIEWER_SUBAGENT_ENV } from "./lib/reviewer.ts";
 import { formatStatusPill } from "./lib/status-ui.ts";
+import { bootstrapMemories } from "./lib/memory/bootstrap.ts";
 import { memoryCommand, memoryCompletions, memoryNotice } from "./lib/memory/commands.ts";
 import { memorySettingsPaths, readMemorySettings } from "./lib/memory/config.ts";
-import { extractMemories, reviewMemories, saveLearned } from "./lib/memory/learning.ts";
-import { combinedSignal, describeProposal, forgetMemory, scanMemoryText, writeMemory, type Access } from "./lib/memory/operations.ts";
+import { describeReviewedMemory, extractMemories, reviewMemories, saveLearned } from "./lib/memory/learning.ts";
+import { combinedSignal, forgetMemory, scanMemoryText, writeMemory, type Access } from "./lib/memory/operations.ts";
 import { resolveProject } from "./lib/memory/project.ts";
 import { CATEGORIES, cleanText, MAX_CONTENT_BYTES, memoryId, validateCandidate, type Source } from "./lib/memory/records.ts";
 import { hasRecallPart, recallBlock, serializeRecall } from "./lib/memory/retrieval.ts";
 import { MemoryStore } from "./lib/memory/store.ts";
 
 const LEARNER_PROMPT = new URL("./memory.md", import.meta.url);
+const BOOTSTRAP_PROMPT = new URL("./memory-bootstrap.md", import.meta.url);
 const AUTO_INTERVAL_MS = 120_000;
 
 const toolParams = Type.Object({
@@ -208,7 +210,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("memory", {
-    description: "Manage project memory, recall saved facts, or review session learning",
+    description: "Manage project memory, learn from the session, or bootstrap from tracked Git files",
     getArgumentCompletions: memoryCompletions,
     async handler(args, ctx) {
       try {
@@ -217,19 +219,25 @@ export default function (pi: ExtensionAPI) {
         await memoryCommand(args, {
           ctx, access, memoryDir, paths: original.paths,
           settings: () => readMemorySettings(current(ctx).paths), refreshStatus: () => status(ctx),
-          async learn(topic) {
+          async learn(mode, topic) {
             if (learning) throw new Error("Memory learning is already running.");
             learning = true;
             try {
               const { config } = access.enabled();
-              const result = await extractMemories(ctx, access, config, readFileSync(LEARNER_PROMPT, "utf8"), ctx.sessionManager.getBranch(), topic);
+              if (mode !== "learn") memoryNotice(ctx, "Memory bootstrap sends scanned Git index excerpts to the configured learner model.");
+              const result = mode === "learn"
+                ? await extractMemories(ctx, access, config, readFileSync(LEARNER_PROMPT, "utf8"), ctx.sessionManager.getBranch(), topic)
+                : await bootstrapMemories(ctx, access, config, original.project.root, readFileSync(BOOTSTRAP_PROMPT, "utf8"), mode === "bootstrap-deep");
+              if ("hasEvidence" in result && !result.hasEvidence) {
+                return memoryNotice(ctx, "No eligible Git index excerpts found. Stage or commit project docs or manifests, or try /memory bootstrap-deep for tracked source.");
+              }
               if (!result.candidates.length) return memoryNotice(ctx, "No durable project memories found.");
               const items = await reviewMemories(access, result.candidates, ctx.hasUI ? ctx.ui : undefined);
               if (!ctx.hasUI) {
-                return memoryNotice(ctx, `Proposed memories (preview only, none saved):\n${items.map(item => describeProposal(item.candidate, item.plan)).join("\n\n")}`);
+                return memoryNotice(ctx, `Proposed memories (preview only, none saved):\n${items.map(describeReviewedMemory).join("\n\n")}`);
               }
               if (!items.length) return memoryNotice(ctx, "No memories approved; nothing saved.");
-              const count = await saveLearned(access, items, { type: "learn", session: original.sessionId, message: result.message });
+              const count = await saveLearned(access, items, { type: "learn", session: original.sessionId, message: "message" in result ? result.message : undefined });
               memoryNotice(ctx, `Saved ${count} approved ${count === 1 ? "memory" : "memories"}.`);
               status(ctx);
             } finally { learning = false; }

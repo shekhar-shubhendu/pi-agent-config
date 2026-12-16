@@ -197,13 +197,21 @@ A natural-language request asks Pi to propose a change; **the tool call cannot a
 
 `/memory learn [topic]` uses recent user and assistant text on the current session branch, not tool logs or raw history. It scans the bounded excerpt locally before sending it to the configured Pi model, then validates and scans the proposed facts. In the review, open a candidate to inspect or edit its text and see the previous value for conflicts. Select individual candidates or select all, then approve. Noninteractive print mode only previews candidates (on stderr); an RPC client can approve via Pi's extension UI protocol.
 
+#### Seed memory in a new repository
+
+Run `/memory bootstrap` before your first coding session to propose useful project memories from up to six Git-tracked docs, build manifests, and CI files. Use `/memory bootstrap-deep` when those files are sparse: the learner can choose up to six more tracked source, test, or config files from a bounded catalog, then make proposals from the excerpts. Neither command needs prior chat history or runs project commands.
+
+Both commands read the **Git index**: staged changes are included, unstaged changes are not. Stage or commit the files first in a new repo. Memory skips ignored and untracked files, symlinks, submodules, binaries, oversized files, and recognized sensitive paths such as `.env`. Gitleaks scans the selected excerpts before they are sent to the configured learner's provider; deep mode also sends a scanned list of eligible paths. Don't use bootstrap if you can't share those files with that provider. Each proposal names a supporting file. Review and approve it before saving; print mode only previews it. Bootstrap can be rerun and follows the same duplicate and conflict rules as `/memory learn`.
+
 | Command | Purpose |
 | --- | --- |
 | `/memory` | Effective configuration and help |
 | `/memory on`, `off`, `inherit` | Set this project's preference or clear its override |
 | `/memory global on`, `/memory global off` | Set the default for all projects without an explicit override |
 | `/memory auto on`, `/memory auto off` | Opt into or out of automatic learning in enabled projects |
-| `/memory remember <text>`, `/memory learn [topic]` | Direct save or model-assisted review |
+| `/memory model [<provider/model>\|reset]` | Open the learner model picker, set a model directly, or restore the session default |
+| `/memory remember <text>`, `/memory learn [topic]` | Direct save or model-assisted review of this session |
+| `/memory bootstrap`, `/memory bootstrap-deep` | Seed memory from the Git index; deep mode also explores selected source and tests |
 | `/memory list`, `/memory stats` | List recent/high-priority entries, or check usage and search mode |
 | `/memory search <query>`, `/memory recall <query>` | List keyword matches or display bounded full references |
 | `/memory show <id>`, `/memory edit <id>` | Inspect an entry or open an editor |
@@ -238,7 +246,7 @@ Global `settings.json` in Pi's agent directory (defaults shown):
 
 Use `/memory global on` to enable Memory in all new and existing projects that inherit the global default. `/memory on` enables just this project even when the global setting is off; `/memory off` disables just this project even when the global setting is on. `/memory inherit` clears the override. In `.pi/settings.json` at the Git root (or working directory for a non-Git project), set `"memory": { "enabled": true }` or `false` to override, or omit `enabled` to inherit. This block only controls project enablement; automatic learning and model options are global. Changes are read on the next operation without a restart; the footer refreshes on a request or a Memory command. Disabling Memory stops future model operations, recall and learning but does not delete memories or remove information already present in an existing session. In a trusted project, confirmed `forget` and `clear` are still allowed while disabled. Other data-management operations, including editing and pinning, require memory to be enabled.
 
-`learner.model: null` uses the session model. To choose another, use a Pi model ID or `provider/model` (including a configured LiteLLM provider/model). Learning sends a bounded, scanned excerpt to that model's provider and may incur normal model charges. No model is called for direct saves or keyword recall. `confirmLearning: false` skips the extra batch confirmation, not review/selection and explicit approval. `confirmOverwrite: false` permits an explicitly requested slash-command overwrite of an unpinned memory without the extra dialog; it does not bypass tool or learner update approval.
+`learner.model: null` uses the session model. Use `/memory model` to open Pi’s model picker or `/memory model <provider/model>` to set the global learner model directly. The picker’s “Use session default” option and `/memory model reset` both clear the override. This changes the model for `/memory learn`, both bootstrap commands, and automatic learning, not the current chat model. Learning sends a bounded, scanned excerpt to that model's provider and may incur normal model charges. No model is called for direct saves or keyword recall. `confirmLearning: false` skips the extra batch confirmation, not review/selection and explicit approval. `confirmOverwrite: false` permits an explicitly requested slash-command overwrite of an unpinned memory without the extra dialog; it does not bypass tool or learner update approval.
 
 With `autoCapture: true`, Pi can learn **new** facts from completed interactive requests, at most once every two minutes per Pi process. It skips nested/extension-started, RPC and print runs, never replaces existing entries, and respects project trust and effective enablement. There is no daemon or shutdown capture. Automatic recall is separate: it uses keywords, priority and pins, excludes expired facts, and injects current-request reference text without adding it to saved session history. The `maxRecallTokens` guard uses a conservative UTF-8 byte budget rather than a provider-specific tokenizer. The model still sees the recalled text and may refer to it in its replies.
 

@@ -39,9 +39,20 @@ esac
     requests.push(request);
     const { model, messages, tools } = request;
     const user = content(messages.findLast(message => message.role === "user"));
+    const planning = messages.some(message => /from availablePaths/.test(content(message)));
+    const bootstrapping = messages.some(message => /bounded snapshot of the Git index/.test(content(message)));
     const learning = messages.some(message => /extract durable project knowledge/.test(content(message)));
+    let answer = learning ? JSON.stringify(extracted) : "Mock response.";
+    if (planning) {
+      const paths = JSON.parse(user).availablePaths as string[];
+      answer = JSON.stringify(paths.slice(0, 1));
+    }
+    if (bootstrapping) {
+      const files = JSON.parse(user).files as { path: string }[];
+      answer = JSON.stringify([{ key: "bootstrap.evidence", category: "convention", content: "Mock fact from repository evidence.", evidence: files.at(-1)?.path }]);
+    }
     const toolName = user.includes("call context") ? "context" : "memory";
-    const callTool = !learning && !messages.slice(messages.findLastIndex(message => message.role === "user") + 1).some(message => message.role === "tool") &&
+    const callTool = !planning && !learning && !messages.slice(messages.findLastIndex(message => message.role === "user") + 1).some(message => message.role === "tool") &&
       (user.includes("tool request") || user.includes("call context")) && tools?.some(tool => tool.function?.name === toolName);
     const choice = callTool ? {
       index: 0,
@@ -53,7 +64,7 @@ esac
       }] },
       finish_reason: "tool_calls",
     } : {
-      index: 0, delta: { role: "assistant", content: learning ? JSON.stringify(extracted) : "Mock response." }, finish_reason: "stop",
+      index: 0, delta: { role: "assistant", content: answer }, finish_reason: "stop",
     };
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.end(`data: ${JSON.stringify({ id: "mem", object: "chat.completion.chunk", created: 0, model, choices: [choice] })}\n\ndata: [DONE]\n\n`);
@@ -151,6 +162,43 @@ test("headless memory rejects model writes and previews /memory learn without pe
   assert.equal(f.requests.filter(request => request.model === "learner").length, 1, "secret context never reached the learner");
 });
 
+async function stageBootstrapFixture(project: string) {
+  const git = (...args: string[]) => promisify(execFile)("git", args, { cwd: project });
+  await git("init");
+  await writeFile(join(project, "README.md"), "Staged project docs.\n");
+  await writeFile(join(project, "index.ts"), "// Source evidence.\n");
+  await git("add", "README.md", "index.ts");
+}
+
+test("bootstrap and bootstrap-deep preview cited proposals in a new Pi session without writing", { timeout: 15_000 }, async (t) => {
+  const f = await fixture(t);
+  await stageBootstrapFixture(f.project);
+  const settings = join(f.agentDir, "settings.json");
+  await writeFile(settings, JSON.stringify({ memory: { enabled: true, learner: { thinking: "off", maxFactsPerRun: 3 } } }));
+  const shallow = await f.run([`/memory model ${f.provider}/learner`, "/memory model", "/memory bootstrap"]);
+  assert.ok(shallow.stderr.includes(`Memory learner model: ${f.provider}/learner`));
+  assert.deepEqual(JSON.parse(await readFile(settings, "utf8")).memory.learner,
+    { thinking: "off", maxFactsPerRun: 3, model: `${f.provider}/learner` });
+  assert.match(shallow.stderr, /preview only, none saved/);
+  assert.match(shallow.stderr, /Supporting Git index path: README.md/);
+  assert.equal(f.requests.length, 1);
+  const deep = await f.run(["/memory bootstrap-deep", "/memory list"]);
+  assert.match(deep.stderr, /Supporting Git index path: index.ts/);
+  assert.match(deep.stderr, /No project memories/);
+  assert.equal(f.requests.length, 3);
+  for (const { model, tools } of f.requests) {
+    assert.equal(model, "learner");
+    assert.equal(tools?.length ?? 0, 0);
+  }
+  const invalid = await f.run(["/memory model nonexistent/model"]);
+  assert.match(invalid.stderr, /nonexistent\/model/);
+  assert.equal(JSON.parse(await readFile(settings, "utf8")).memory.learner.model, `${f.provider}/learner`);
+  const reset = await f.run(["/memory model reset", "/memory bootstrap"]);
+  assert.match(reset.stderr, /Memory learner model: session default/);
+  assert.equal(f.requests.at(-1)?.model, "mock");
+  assert.deepEqual(JSON.parse(await readFile(settings, "utf8")).memory.learner, { thinking: "off", maxFactsPerRun: 3 });
+});
+
 test("native RPC dialogs authorize just the requested operation; extension-originated runs cannot prompt for writes", { timeout: 18_000 }, async (t) => {
   const f = await fixture(t);
   await writeFile(join(f.agentDir, "settings.json"), JSON.stringify({ memory: { enabled: true } }));
@@ -197,8 +245,46 @@ test("native RPC dialogs authorize just the requested operation; extension-origi
     if (event.method === "select") send({ type: "extension_ui_response", id: event.id, value: actions.shift() });
     if (event.method === "confirm") send({ type: "extension_ui_response", id: event.id, confirmed: true });
   });
+  await stageBootstrapFixture(f.project);
+  send({ id: "bootstrap", type: "prompt", message: "/memory bootstrap" });
+  let reviewed = false;
+  await until(event => event.type === "response" && event.id === "bootstrap", event => {
+    if (event.method !== "select") return;
+    assert.ok(event.options?.some(option => option.includes("[README.md]")));
+    reviewed = true;
+    send({ type: "extension_ui_response", id: event.id, cancelled: true });
+  });
+  assert.ok(reviewed, "bootstrap offered a cited candidate to review before any write");
+  const nothingSaved = await f.run(["/memory list"]);
+  assert.doesNotMatch(nothingSaved.stderr, /Mock fact from repository evidence/);
+  send({ id: "save-bootstrap", type: "prompt", message: "/memory bootstrap-deep" });
+  const bootstrapActions = ["Select all non-duplicates", "Approve selected"];
+  await until(event => event.type === "response" && event.id === "save-bootstrap", event => {
+    if (event.method === "select") send({ type: "extension_ui_response", id: event.id, value: bootstrapActions.shift() });
+    if (event.method === "confirm") send({ type: "extension_ui_response", id: event.id, confirmed: true });
+  });
+  const pickMemoryModel = async (id: string, value?: string) => {
+    send({ id, type: "prompt", message: "/memory model" });
+    let opened = false;
+    await until(event => event.type === "response" && event.id === id, event => {
+      if (event.method !== "select") return;
+      assert.equal(event.title, "Select Memory learner model");
+      if (value) assert.ok(event.options?.includes(value));
+      send({ type: "extension_ui_response", id: event.id, ...(value ? { value } : { cancelled: true }) });
+      opened = true;
+    });
+    assert.ok(opened, "the Memory learner picker opened");
+  };
+  const savedModel = async () => JSON.parse(await readFile(join(f.agentDir, "settings.json"), "utf8")).memory.learner?.model;
+  await pickMemoryModel("pick-learner", `${f.provider}/learner`);
+  assert.equal(await savedModel(), `${f.provider}/learner`);
+  await pickMemoryModel("cancel-picker");
+  assert.equal(await savedModel(), `${f.provider}/learner`);
+  await pickMemoryModel("pick-session-default", "(Use session default)");
+  assert.equal(await savedModel(), undefined);
   const memories = await f.run(["/memory list"]);
   assert.match(memories.stderr, /Testing uses JUnit/);
   assert.match(memories.stderr, /Integration tests use Testcontainers/);
+  assert.match(memories.stderr, /Mock fact from repository evidence/);
   assert.doesNotMatch(memories.stderr, /Unsolicited memory attempt/);
 });

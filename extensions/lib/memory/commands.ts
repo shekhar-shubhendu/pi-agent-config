@@ -1,18 +1,20 @@
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { setMemorySetting, type memorySettingsPaths, type MemorySettings } from "./config.ts";
+import { resolveReviewerModelSpec } from "../model-list.ts";
+import { selectModel } from "../model-picker.ts";
+import { setMemoryLearnerModel, setMemorySetting, type memorySettingsPaths, type MemorySettings } from "./config.ts";
 import { confirmAction, forgetMemory, writeMemory, type Access } from "./operations.ts";
 import { cleanText, memoryId, validateCandidate, type Memory, type Source } from "./records.ts";
 import { serializeRecall } from "./retrieval.ts";
 
 const COMMANDS = [
-  "on", "off", "inherit", "global on", "global off", "auto on", "auto off",
-  "learn", "remember", "list", "search", "recall", "show", "edit", "forget", "pin", "unpin", "clear", "stats", "export", "export json", "export markdown",
+  "on", "off", "inherit", "global on", "global off", "auto on", "auto off", "model", "model reset",
+  "learn", "bootstrap", "bootstrap-deep", "remember", "list", "search", "recall", "show", "edit", "forget", "pin", "unpin", "clear", "stats", "export", "export json", "export markdown",
 ];
 
 export const memoryCompletions = (prefix: string) => COMMANDS.filter(value => value.startsWith(prefix)).map(value => ({ value, label: value }));
-const HELP = "Use /memory on|off|inherit, global on|off, auto on|off, remember <text>, learn [topic], list, search|recall <query>, show|edit|forget|pin|unpin <id>, clear, stats, or export [json|markdown].";
+const HELP = "Use /memory on|off|inherit, global on|off, auto on|off, model [<provider/model>|reset], remember <text>, learn [topic], bootstrap|bootstrap-deep, list, search|recall <query>, show|edit|forget|pin|unpin <id>, clear, stats, or export [json|markdown].";
 
 export function memoryNotice(ctx: ExtensionCommandContext, text: string, type: "info" | "warning" | "error" = "info") {
   if (ctx.hasUI) ctx.ui.notify(text, type);
@@ -43,7 +45,7 @@ interface CommandState {
   memoryDir: string;
   settings(): MemorySettings;
   refreshStatus(): void;
-  learn(topic: string): Promise<void>;
+  learn(mode: "learn" | "bootstrap" | "bootstrap-deep", topic: string): Promise<void>;
 }
 
 export async function memoryCommand(args: string, state: CommandState) {
@@ -65,11 +67,34 @@ export async function memoryCommand(args: string, state: CommandState) {
     refreshStatus();
     return tell(`Global memory ${verb === "auto" ? "automatic learning" : "default"}: ${value}.`);
   }
+  if (verb === "model") {
+    let spec: string | undefined;
+    let authConfigured = true;
+    if (!value) {
+      const currentSpec = settings().global.learner.model ?? undefined;
+      if (!ctx.hasUI) return tell(`Memory learner model: ${currentSpec ?? "session default"}.`);
+      const picked = await selectModel(ctx, { title: "Select Memory learner model", currentSpec });
+      if (picked.cancelled) return;
+      ({ spec, authConfigured } = picked);
+    } else if (value !== "reset") {
+      const resolved = resolveReviewerModelSpec(value, ctx.modelRegistry.getAvailable(), ctx.modelRegistry.getAll());
+      if (!resolved.ok) throw new Error(resolved.error);
+      ({ spec, authConfigured } = resolved);
+    }
+    access.signal.throwIfAborted();
+    setMemoryLearnerModel(paths, spec);
+    const label = `Memory learner model: ${spec ?? "session default"}.`;
+    return authConfigured ? tell(label) : memoryNotice(ctx, `${label} Provider authentication is not configured in Pi.`, "warning");
+  }
   const source: Source = { type: "manual", session: ctx.sessionManager.getSessionId() };
   switch (verb) {
+    case "bootstrap":
+    case "bootstrap-deep":
+      if (value) throw new Error(`Usage: /memory ${verb}`);
+      // fall through to the shared idle check and review flow
     case "learn":
-      if (!ctx.isIdle()) throw new Error("Wait until Pi is idle before learning from the session.");
-      return state.learn(value);
+      if (!ctx.isIdle()) throw new Error("Wait until Pi is idle before starting Memory learning.");
+      return state.learn(verb, value);
     case "remember": {
       const candidate = validateCandidate({ content: value });
       const result = await writeMemory(access, { candidate, source, authorize: "command" });

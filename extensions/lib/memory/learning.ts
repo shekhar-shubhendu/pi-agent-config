@@ -36,15 +36,28 @@ export function extractionContext(entries: readonly SessionMessage[]): { message
   return { messages: messages.reverse(), lastMessage };
 }
 
-export function validateExtraction(text: string, limit: number): Candidate[] {
+export type ProposedMemory = Candidate & { evidence?: string };
+
+export function learnerArray(text: string, limit: number): unknown[] {
   if (Buffer.byteLength(text) > 48_000) throw new Error("Memory learner returned too much data.");
   const value = text.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i, "$1");
+  const parsed: unknown = JSON.parse(value);
+  if (!Array.isArray(parsed) || parsed.length > limit) throw new Error("Invalid memory learner response.");
+  return parsed;
+}
+
+export function validateExtraction(text: string, limit: number, evidencePaths?: ReadonlySet<string>): ProposedMemory[] {
   try {
-    const parsed: unknown = JSON.parse(value);
-    if (!Array.isArray(parsed) || parsed.length > limit) throw new Error();
-    const candidates = parsed.map(item => {
-      if (!item || typeof item.key !== "string" || typeof item.category !== "string" || "expiresAt" in item) throw new Error();
-      return validateCandidate(item);
+    const candidates = learnerArray(text, limit).map((item): ProposedMemory => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error();
+      const { evidence, ...candidate } = item as Record<string, unknown>;
+      if (typeof candidate.key !== "string" || typeof candidate.category !== "string" || "expiresAt" in candidate) throw new Error();
+      if (evidencePaths) {
+        if (typeof evidence !== "string" || !evidencePaths.has(evidence)) throw new Error();
+        return { ...validateCandidate(candidate), evidence };
+      }
+      if (Object.hasOwn(item, "evidence")) throw new Error();
+      return validateCandidate(candidate);
     });
     // If the model gave conflicting values the same key, neither has a clear
     // claim to be authoritative. Do not select one based on array order.
@@ -72,6 +85,14 @@ export async function extractMemories(ctx: ExtensionContext, access: Access, con
   const focus = topic ? cleanText(topic, 512) : "";
   await access.scan([focus, ...messages.map(message => message.text)].join("\n\n"), access.signal);
   if (!access.enabled().config.autoCapture && automatic) return { candidates: [] };
+  const signal = combinedSignal(access.signal, AbortSignal.timeout(config.learner.timeoutMs));
+  const response = await requestLearner(ctx, access, config, `${prompt}\nReturn at most ${config.learner.maxFactsPerRun} entries.`,
+    { topic: focus, messages }, signal);
+  return { candidates: validateExtraction(response, config.learner.maxFactsPerRun), message: lastMessage };
+}
+
+export async function requestLearner(ctx: ExtensionContext, access: Access, config: MemoryConfig,
+  systemPrompt: string, input: unknown, signal: AbortSignal): Promise<string> {
   let model = ctx.model;
   if (config.learner.model) {
     const resolved = resolveReviewerModelSpec(config.learner.model, ctx.modelRegistry.getAvailable(), ctx.modelRegistry.getAll());
@@ -79,13 +100,12 @@ export async function extractMemories(ctx: ExtensionContext, access: Access, con
     model = ctx.modelRegistry.find(resolved.provider, resolved.id);
   }
   if (!model) throw new Error("No memory learner model is available. Select a Pi model or configure memory.learner.model.");
-  const signal = combinedSignal(access.signal, AbortSignal.timeout(config.learner.timeoutMs));
   let result;
   try {
     const selected = model;
     result = await abortable(signal, () => ctx.modelRegistry.streamSimple(selected, {
-      systemPrompt: `${prompt}\nReturn at most ${config.learner.maxFactsPerRun} entries.`,
-      messages: [{ role: "user", timestamp: Date.now(), content: JSON.stringify({ topic: focus, messages }) }],
+      systemPrompt,
+      messages: [{ role: "user", timestamp: Date.now(), content: JSON.stringify(input) }],
     }, {
       signal,
       maxTokens: 3_000,
@@ -108,27 +128,31 @@ export async function extractMemories(ctx: ExtensionContext, access: Access, con
     case "deferred": throw new Error("Memory learner request was deferred by the model provider. Try again or select a different learner model.");
     default: throw new Error("Memory learner response ended before the model finished. Try again.");
   }
-  return { candidates: validateExtraction(textOf(result.content), config.learner.maxFactsPerRun), message: lastMessage };
+  return textOf(result.content);
 }
 
-type ReviewItem = { candidate: Candidate; plan: Plan; selected: boolean };
+type ReviewItem = { candidate: Candidate; plan: Plan; selected: boolean; evidence?: string };
+
+export function describeReviewedMemory({ candidate, plan, evidence }: ReviewItem): string {
+  return describeProposal(candidate, plan) + (evidence ? `\n\nSupporting Git index path: ${evidence}` : "");
+}
 
 type ReviewUI = Pick<ExtensionContext["ui"], "select" | "editor">;
 
-export async function reviewMemories(access: Access, candidates: Candidate[], ui?: ReviewUI): Promise<ReviewItem[]> {
+export async function reviewMemories(access: Access, candidates: ProposedMemory[], ui?: ReviewUI): Promise<ReviewItem[]> {
   const items: ReviewItem[] = [];
   // Validate candidates for display too: do not surface a found secret in a
   // local notification, RPC UI or a preview emitted by noninteractive mode.
-  for (const candidate of candidates) {
+  for (const { evidence, ...candidate } of candidates) {
     await access.scan(candidateTextForScan(candidate), access.signal);
-    items.push({ candidate, plan: access.enabled().store.plan(candidate), selected: false });
+    items.push({ candidate, plan: access.enabled().store.plan(candidate), selected: false, evidence });
   }
   if (!ui || !items.length) return items;
   const deadline = combinedSignal(access.signal, AbortSignal.timeout(5 * 60_000));
   const select = (title: string, options: string[]) => abortable(deadline, () => ui.select(title, options, { signal: deadline }));
   try {
     while (true) {
-      const rows = items.map(({ candidate, plan, selected }, i) => `${i + 1}. ${selected ? "[x]" : "[ ]"} ${plan.kind} · ${candidate.category} · ${candidate.key} — ${candidate.content.replace(/\s+/g, " ").slice(0, 100)}`);
+      const rows = items.map(({ candidate, plan, selected, evidence }, i) => `${i + 1}. ${selected ? "[x]" : "[ ]"} ${plan.kind} · ${candidate.category} · ${candidate.key}${evidence ? ` [${evidence}]` : ""} — ${candidate.content.replace(/\s+/g, " ").slice(0, 100)}`);
       const actions = ["Select all non-duplicates", "Deselect all", "Approve selected", "Cancel"];
       const choice = await select("Review project memories (open an entry to see details)", [...rows, ...actions]);
       if (!choice || choice === actions[3]) return [];
@@ -146,7 +170,7 @@ export async function reviewMemories(access: Access, candidates: Candidate[], ui
         const approved: ReviewItem[] = [];
         for (const item of selected) {
           if (item.plan.kind !== "update") { approved.push(item); continue; }
-          const answer = await select(describeProposal(item.candidate, item.plan), ["Approve update", "Skip update", "Cancel entire review"]);
+          const answer = await select(describeReviewedMemory(item), ["Approve update", "Skip update", "Cancel entire review"]);
           if (!answer || answer === "Cancel entire review") return [];
           if (answer === "Approve update") approved.push(item);
         }
@@ -156,7 +180,7 @@ export async function reviewMemories(access: Access, candidates: Candidate[], ui
       if (!item) return [];
       const edit = "Edit proposed content";
       const toggle = item.selected ? "Deselect" : "Select";
-      const action = await select(describeProposal(item.candidate, item.plan), [
+      const action = await select(describeReviewedMemory(item), [
         ...(item.plan.kind === "duplicate" ? [] : [toggle]), edit, "Back",
       ]);
       if (action === toggle && item.plan.kind !== "duplicate") item.selected = !item.selected;
@@ -166,9 +190,11 @@ export async function reviewMemories(access: Access, candidates: Candidate[], ui
         const content = await ui.editor(`Edit ${item.candidate.key}`, item.candidate.content);
         deadline.throwIfAborted();
         if (content !== undefined) {
+          const contentBeforeEdit = item.candidate.content;
           const candidate = validateCandidate({ ...item.candidate, content });
           await access.scan(candidateTextForScan(candidate), deadline);
           item.candidate = candidate;
+          if (candidate.content !== contentBeforeEdit) item.evidence = undefined;
           item.plan = access.enabled().store.plan(candidate);
           item.selected = false;
         }
