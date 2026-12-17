@@ -27,6 +27,7 @@ import {
   type NormalizedBuildSystemPromptOptions,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { registerTokenReport } from "./lib/token-report.ts";
 import { formatToggleStatus } from "./lib/status-ui.ts";
 import {
   readSettings,
@@ -271,6 +272,7 @@ function buildPrompt(
 type ContextEdit = QueuedEdit;
 
 export default function (pi: ExtensionAPI) {
+  registerTokenReport(pi);
   const edits: ContextEdit[] = [];
   let startedAt = Date.now();
   /** Running cost of the current run, so the meter does not reset every turn. */

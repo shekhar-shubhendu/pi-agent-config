@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -55,11 +56,13 @@ test('FreeHand keeps meters in place across tool turns, prompts and resume witho
   ]);
   const sessionDir = join(dir, 'sessions');
   await mkdir(sessionDir);
+  const cliArgs = [
+    '--agent-dir', dir, '-ne', ...extensions, '-ns', '-nbt', '--no-mcp', '--session-dir', sessionDir,
+    '--model', `${provider}/mock`,
+  ];
+  const options = { cwd: dir, env: { ...process.env, MOCK_FREEHAND_KEY: 'test-key' }, timeout: 10_000 };
   function run(sessionArgs: string[], ...prompts: string[]) {
-    const pending = promisify(execFile)('pi', [
-      '--agent-dir', dir, '-ne', ...extensions, '-ns', '-nbt', '--no-mcp', '--session-dir', sessionDir, ...sessionArgs,
-      '--model', `${provider}/mock`, '-p', ...prompts,
-    ], { cwd: dir, env: { ...process.env, MOCK_FREEHAND_KEY: 'test-key' }, timeout: 10_000 });
+    const pending = promisify(execFile)('pi', [...cliArgs, ...sessionArgs, '-p', ...prompts], options);
     pending.child.stdin?.end();
     return pending;
   }
@@ -78,4 +81,32 @@ test('FreeHand keeps meters in place across tool turns, prompts and resume witho
   assert.deepEqual(captured[3].slice(0, captured[2].length), captured[2]);
   assert.equal(captured[3].filter(isMeter).length, 3);
   assert.match(textOf(meter), /in 2k \(cache read 1\.5k, write 100\) out 40/);
+
+  const rpc = spawn('pi', [...cliArgs, '--no-session', '--mode', 'rpc'], options);
+  const lines = createInterface({ input: rpc.stdout });
+  t.after(() => { lines.close(); rpc.kill(); });
+  const events = lines[Symbol.asyncIterator]();
+  function prompt(message: string) { rpc.stdin.write(JSON.stringify({ type: 'prompt', message }) + '\n'); }
+  async function until(type: string): Promise<{ message?: string }> {
+    for (;;) {
+      const next = await events.next();
+      assert.equal(next.done, false, `Pi ended before ${type}`);
+      const event = JSON.parse(next.value);
+      if (event.type === type && (type !== 'extension_ui_request' ||
+          (event.method === 'notify' && event.message?.includes('Session (recorded):')))) return event;
+    }
+  }
+  prompt('/tokens');
+  assert.match((await until('extension_ui_request')).message ?? '', /No completed request with usage yet/);
+  assert.equal(captured.length, 4, 'the report must not send a model request');
+  prompt('measure this request');
+  await until('agent_end');
+  prompt('/tokens');
+  const report = (await until('extension_ui_request')).message ?? '';
+  assert.match(report, /Last request \(provider\): input 2,000 · output 40 · total 2,040/);
+  assert.match(report, /Base system prompt: [1-9][0-9,]* B/);
+  assert.match(report, /Latest user text: 20 B/);
+  assert.match(report, /Tool definitions: [1-9][0-9,]* B/);
+  assert.equal(captured.length, 5);
+  assert.ok(captured[4].every(message => !textOf(message).includes('/tokens')));
 });

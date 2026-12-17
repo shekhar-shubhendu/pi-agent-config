@@ -62,12 +62,15 @@ FreeHand, Gitleaks, LiteLLM, Reviewer, Advisor, and Memory display their state i
 - Gives the model a `context` tool to list, edit, or summarize conversation history. The per-turn meter reports context use, total input with cache reads and writes, cost, and elapsed time, with a prune hint at 70% or higher. Meter notes stay in the model transcript so ordinary follow-ups can reuse the same prompt prefix; pruning earlier messages still changes it.
 - Set `freehand.hideTools` to change which tools are hidden. A project `freehand` setting takes precedence over the global setting.
 - Disable automatic compaction for manual context management: set `"compaction": { "enabled": false }` in `.pi/settings.json`.
+- `/tokens` works even with FreeHand mode off. It reports provider usage for the active branch’s latest completed request and totals for the whole session, without making a model call.
+- The input breakdown estimates sizes for skills, MCP, tools, Memory, and conversation context. It becomes available after a request completes and resets on `/reload`.
 
 | Command | Action |
 | --- | --- |
 | `/freehand`, `/freehand on`, `/freehand off` | Toggle or set the mode; turning it off restores the tools it hid |
 | `/freehand status` | Check the current mode |
 | `/freehand edits`, `/freehand undo` | Inspect or revert logged context edits |
+| `/tokens` | Show input, output, cache usage, and an estimated context breakdown |
 
 ### Gitleaks guard
 
