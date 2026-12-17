@@ -22,9 +22,23 @@ export function recallSelection(store: Pick<MemoryStore, "search" | "pinned">, q
   // stronger than the weakest FTS matches. Keep single technical queries useful
   // even when a term appears only in the details.
   const terms = keywords(query);
-  const best = matches[0]?.rank ?? 0;
-  const relevant = matches.filter(row => terms.length <= 2 || (row.rank ?? 0) >= Math.max(2, best * 0.20) ||
-    keywords(`${row.title} ${row.summary}`).some(term => terms.includes(term)));
+  const [lead] = matches;
+  const best = lead?.rank ?? 0;
+  const queryTerms = new Set(terms);
+  const matchingTerms = (text: string) => keywords(text).filter(term => queryTerms.has(term));
+  const leadTitleTerms = lead && terms.length > 2 ? matchingTerms(lead.title) : [];
+  // When the leading title matches a clear topic, a lone hit on a word from
+  // its summary (but not its title) is likely incidental, e.g. "session" in
+  // a question about recent snapshots. Keep matches that share the topic or
+  // introduce another query term, and leave short technical lookups alone.
+  const incidental = new Set(lead && leadTitleTerms.length >= 2 ?
+    matchingTerms(lead.summary).filter(term => !leadTitleTerms.includes(term)) : []);
+  const relevant = matches.filter(row => {
+    if (terms.length <= 2) return true;
+    const compact = matchingTerms(`${row.title} ${row.summary}`);
+    if (compact.length === 1 && incidental.has(compact[0])) return false;
+    return compact.length > 0 || (row.rank ?? 0) >= Math.max(2, best * 0.20);
+  });
   const essential = pinned.slice(0, relevant.length ? Math.max(1, Math.floor(config.maxRecallItems / 2)) : pinned.length);
   const result = select([...essential, ...relevant, ...pinned], config, checkpoint);
   const ranked = new Map(matches.map(row => [row.id, row.rank]));
