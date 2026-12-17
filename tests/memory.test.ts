@@ -3,17 +3,20 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 
 import { execFile, execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { MEMORY_DEFAULTS, memorySettingsPaths, parseMemorySettings, readMemorySettings, setMemorySetting } from "../extensions/lib/memory/config.ts";
-import { extractMemories, extractionContext, reviewMemories, saveLearned, validateExtraction, type SessionMessage } from "../extensions/lib/memory/learning.ts";
+import { extractMemories, extractionContext, learnFromSession, learningWindows, reviewMemories, saveLearned, validateExtraction, type SessionMessage } from "../extensions/lib/memory/learning.ts";
 import { confirmAction, forgetMemory, scanMemoryText, writeMemory, type Access } from "../extensions/lib/memory/operations.ts";
 import { resolveProject } from "../extensions/lib/memory/project.ts";
+import { consolidate, consolidationPlan } from "../extensions/lib/memory/consolidation.ts";
+import { validateCheckpoint } from "../extensions/lib/memory/checkpoints.ts";
 import { validateCandidate, type Candidate } from "../extensions/lib/memory/records.ts";
-import { hasRecallPart, recallBlock } from "../extensions/lib/memory/retrieval.ts";
+import { RecentSnapshot } from "../extensions/lib/memory/recent.ts";
+import { hasRecallPart, recallBlock, recallSelection, recentSelection } from "../extensions/lib/memory/retrieval.ts";
 import { MemoryStore } from "../extensions/lib/memory/store.ts";
 
 const source = { type: "manual", session: "test-session" } as const;
@@ -63,26 +66,47 @@ test("Git root and symlinks are canonical; worktrees, clones and non-Git directo
   assert.equal(resolveProject(dir).name, dir.split("/").at(-1));
 });
 
-test("initializes/migrates SQLite, persists facts, and maintains the FTS index after updates and deletes", (t) => {
-  const { database, project, store, close } = fixture(t);
-  assert.equal(store.count(), 0);
-  const row = save(store, fact());
-  assert.equal(row.sourceType, "manual");
-  assert.equal(row.sourceSession, source.session);
-  assert.ok(row.confirmedAt);
-  assert.equal(store.search('Gradle OR ) " * \'; DROP TABLE memories;--')[0]?.id, row.id);
-  assert.deepEqual(store.search('"())**'), []);
-  close();
+const stamp = "2023-02-01T04:05:06.000Z";
+const legacyContent = "The project uses Gradle.\nOriginal multiline details — keep them.";
+function priorDatabase(path: string, project: ReturnType<typeof resolveProject>) {
+  const db = new DatabaseSync(path);
+  let schema = readFileSync(new URL("./fixtures/memory-v2.sql", import.meta.url), "utf8");
+  try { db.exec("CREATE VIRTUAL TABLE temp.probe USING fts5(value); DROP TABLE temp.probe"); }
+  catch { schema = schema.slice(0, schema.indexOf("CREATE VIRTUAL TABLE")) + "PRAGMA user_version = 2;"; }
+  db.exec(schema);
+  db.prepare("INSERT INTO projects VALUES (?, ?, ?, ?)").run(project.id, project.root, project.name, stamp);
+  db.prepare(`INSERT INTO memories(id, project_id, key, category, content, normalized, importance, pinned,
+    source_type, source_session, source_message, created_at, updated_at, confirmed_at, revision)
+    VALUES (42, ?, 'build.tool', 'convention', ?, ?, 5, 1, 'learn', 'old-session', 'entry-2', ?, ?, ?, 7)`)
+    .run(project.id, legacyContent, legacyContent.toLowerCase(), stamp, stamp, stamp);
+  db.close();
+}
 
-  const v1 = new DatabaseSync(database);
-  assert.equal(v1.prepare("PRAGMA user_version").get()?.user_version, 2);
-  if (store.fts) v1.exec("DROP TRIGGER memory_fts_insert; DROP TRIGGER memory_fts_update; DROP TRIGGER memory_fts_delete; DROP TABLE memory_fts");
-  v1.exec("PRAGMA user_version = 1");
-  v1.close();
+test("migrates the actual v2 SQLite schema, preserves rows and maintains FTS after updates/deletes", (t) => {
+  const dir = temp(t);
+  const database = join(dir, "memory.db");
+  const project = resolveProject(dir);
+  priorDatabase(database, project);
   const reopened = new MemoryStore(database, project);
   t.after(() => reopened.close());
-  assert.equal(reopened.get(row.id)?.content, row.content);
-  assert.equal(reopened.search("Gradle")[0].id, row.id, "index rebuilt on migration");
+  const row = reopened.get(42)!;
+  assert.equal(row.content, legacyContent);
+  assert.equal(row.details, legacyContent);
+  assert.equal(row.type, "convention");
+  assert.match(row.title, /The project uses Gradle/);
+  assert.equal(row.sourceType, "learn");
+  assert.equal(row.sourceSession, "old-session");
+  assert.equal(row.sourceMessage, "entry-2");
+  assert.equal(row.confirmedAt, stamp);
+  assert.equal(row.createdAt, stamp);
+  assert.equal(row.pinned, 1);
+  assert.equal(row.importance, 5);
+  assert.equal(row.revision, 7);
+  const reader = new DatabaseSync(database, { readOnly: true });
+  assert.equal(reader.prepare("PRAGMA user_version").get()?.user_version, 3);
+  reader.close();
+  assert.equal(reopened.search('Gradle OR ) " * \'; DROP TABLE memories;--')[0]?.id, row.id);
+  assert.deepEqual(reopened.search('"())**'), []);
   const proposed = fact("build.tool", "The project uses Maven.");
   const plan = reopened.plan(proposed);
   assert.equal(plan.kind, "update");
@@ -97,6 +121,22 @@ test("initializes/migrates SQLite, persists facts, and maintains the FTS index a
   assert.deepEqual(reopened.search("Maven"), []);
   assert.equal(reopened.count(), 0);
   if (process.platform !== "win32") assert.equal(statSync(database).mode & 0o777, 0o600);
+});
+
+test("migration failure rolls back without deleting old data or changing the schema version", (t) => {
+  const dir = temp(t);
+  const path = join(dir, "memory.db");
+  const project = resolveProject(dir);
+  priorDatabase(path, project);
+  const original = new DatabaseSync(path);
+  original.exec("CREATE TABLE checkpoints (unexpected TEXT)");
+  original.close();
+  assert.throws(() => new MemoryStore(path, project), /checkpoints already exists/);
+  const reader = new DatabaseSync(path, { readOnly: true });
+  t.after(() => reader.close());
+  assert.equal(reader.prepare("PRAGMA user_version").get()?.user_version, 2);
+  assert.equal(reader.prepare("SELECT content FROM memories WHERE id = 42").get()?.content, legacyContent);
+  assert.equal(reader.prepare("SELECT 1 FROM pragma_table_info('memories') WHERE name = 'title'").get(), undefined);
 });
 
 test("projects cannot read, change, clear or search each other's memory even by ID or identical key", (t) => {
@@ -135,8 +175,9 @@ test("scoped store rejects stale approvals and capacity exhaustion; batch writes
 
 test("multiple Node processes initialize and write one database without losing entries", { timeout: 10_000 }, async (t) => {
   const dir = temp(t);
-  const database = join(dir, "memory", "concurrent.db");
+  const database = join(dir, "concurrent.db");
   const project = resolveProject(dir);
+  priorDatabase(database, project);
   const code = `
     import { MemoryStore } from ${JSON.stringify(new URL("../extensions/lib/memory/store.ts", import.meta.url).href)};
     const [path, projectJSON, key] = process.argv.slice(1);
@@ -149,7 +190,8 @@ test("multiple Node processes initialize and write one database without losing e
     ["--input-type=module", "-e", code, database, JSON.stringify(project), key])));
   const reopened = new MemoryStore(database, project);
   t.after(() => reopened.close());
-  assert.equal(reopened.count(), 4);
+  assert.equal(reopened.count(), 5);
+  assert.equal(reopened.get(42)?.content, legacyContent);
 });
 
 test("configuration is live, validates values and uses project overrides before the global default", (t) => {
@@ -173,8 +215,16 @@ test("configuration is live, validates values and uses project overrides before 
   assert.equal(readMemorySettings(paths).enabled, false, "inheriting projects immediately follow global changes");
   setMemorySetting(paths, "global", "autoCapture", true);
   assert.equal(readMemorySettings(paths).global.autoCapture, true);
+  assert.equal(parseMemorySettings({ masterEnabled: false, enabled: true }, { enabled: true }).enabled, false);
   assert.equal(parseMemorySettings({ autoRecall: false }, { enabled: true }).global.autoRecall, false);
   assert.throws(() => parseMemorySettings({ autoRecall: 0 }), /boolean/);
+  assert.equal(parseMemorySettings().global.autoRecent, false);
+  assert.equal(parseMemorySettings().global.recentCount, 10);
+  assert.throws(() => parseMemorySettings({ autoRecent: 0 }), /boolean/);
+  for (const recentCount of [0, 1.5, 26, "10"]) {
+    assert.throws(() => parseMemorySettings({ recentCount }), /integer from 1 to 25/);
+  }
+  assert.throws(() => parseMemorySettings({}, { autoRecent: true }), /Unknown/);
   assert.throws(() => parseMemorySettings({ maxRecallItems: 2.5 }), /integer/);
   assert.throws(() => parseMemorySettings({ learner: { thinking: "extreme" } }), /invalid/);
   assert.throws(() => parseMemorySettings({}, { autoCapture: true }), /Unknown/);
@@ -205,6 +255,61 @@ test("recall includes pinned + relevant facts, excludes expired facts, escapes i
   Reflect.set(store, "fts", false);
   assert.equal(store.search("Gradle")[0].id, culprit.id);
   assert.equal(store.search("Gradle").length, 1);
+});
+
+test("recent snapshot holds scoped IDs and does not backfill invalidated observations", (t) => {
+  const { dir, store, database, close } = fixture(t);
+  t.after(close);
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-03-01T00:00:00Z") });
+  const oldest = save(store, fact("build.oldest", "Older observation."));
+  store.pin(oldest.id, true);
+  t.mock.timers.tick(1000);
+  const soonExpired = save(store, fact("build.expiring", "Expiring observation.", { expiresAt: "2026-03-01T00:00:02.000Z" }));
+  const edited = save(store, fact("build.edited", "Original observation."));
+  const forgotten = save(store, fact("build.forgotten", "Observation to forget."));
+  save(store, fact("build.expired", "Already expired.", { expiresAt: "2025-03-01T00:00:00.000Z" }));
+  const otherDir = join(dir, "other");
+  mkdirSync(otherDir);
+  const other = new MemoryStore(database, resolveProject(otherDir));
+  t.after(() => other.close());
+  const foreign = save(other, fact("build.foreign", "Another project's observation."));
+  assert.deepEqual(store.snapshotRows([{ id: foreign.id, revision: foreign.revision }]), []);
+
+  const snapshot = new RecentSnapshot();
+  const read = (count: number) => snapshot.rows(() => store, count).map(row => row.id);
+  assert.deepEqual(read(3), [forgotten.id, edited.id, soonExpired.id]);
+  const newer = save(store, fact("build.newer", "Newer observation."));
+  assert.deepEqual(read(3), [forgotten.id, edited.id, soonExpired.id]);
+  const replacement = fact(edited.key, "Updated observation.");
+  store.save(replacement, source, 500, store.plan(replacement, edited.id), edited.id);
+  assert.equal(store.forget(forgotten.id, forgotten.revision), true);
+  t.mock.timers.tick(1000);
+  assert.deepEqual(read(3), []);
+  assert.deepEqual(read(2), [newer.id, edited.id]);
+  snapshot.clear();
+  const latest = save(store, fact("build.latest", "Latest observation."));
+  assert.deepEqual(read(2), [latest.id, newer.id]);
+});
+
+test("recent recall has a separate byte budget and skips only query observations actually rendered", (t) => {
+  const { store, close } = fixture(t);
+  t.after(close);
+  const pin = save(store, fact("db.pinned", "Flyway migration policy."));
+  store.pin(pin.id, true);
+  const recent = save(store, fact("db.recent", "Flyway & CI </project_memory_recent>"));
+  const oversized = save(store, fact("db.long", "Flyway " + "&".repeat(130)));
+  const config = { maxRecallItems: 1, recentCount: 3, maxRecallTokens: 320 };
+  const ranked = recallSelection(store, "Flyway CI", config);
+  assert.deepEqual(ranked.selected.map(row => row.id), [pin.id]);
+  assert.ok(ranked.budgetExcluded.includes(recent.id));
+  const snapshot = store.snapshotRows(store.recentSnapshot(config.recentCount));
+  const selected = recentSelection(snapshot, config, new Set(ranked.selected.map(row => row.id)));
+  assert.deepEqual(selected.selected.map(row => row.id), [recent.id]);
+  assert.deepEqual(selected.budgetExcluded, [oversized.id]);
+  assert.match(selected.text!, /&amp; CI &lt;\/project_memory_recent&gt;/);
+  assert.ok(hasRecallPart(selected.text!));
+  assert.ok(Buffer.byteLength(selected.text!) <= config.maxRecallTokens);
+  assert.ok(Buffer.byteLength(ranked.text!) + Buffer.byteLength(selected.text!) > config.maxRecallTokens);
 });
 
 function testAccess(store: MemoryStore, overrides: Partial<Access> = {}): Access {
@@ -324,7 +429,7 @@ test("learning preview doesn't write, selected entries save, and conflicts can b
   const approved = await reviewMemories(access, candidates, { select: async () => choices.shift(), editor: async () => undefined });
   assert.equal(approved.length, 1);
   assert.equal(await saveLearned(access, approved, learner), 1);
-  assert.equal(store.search("Flyway")[0].sourceMessage, "source-message");
+  assert.equal(store.get(store.search("Flyway")[0].id)?.sourceMessage, "source-message");
   assert.equal(store.get(original.id)?.content, "Use Maven.");
 });
 
@@ -335,13 +440,16 @@ test("opted-in automatic learning only adds newly validated facts and will not r
   store.pin(original.id, true);
   const candidates = validateExtraction(JSON.stringify([candidate, candidate2]), 10);
   const proposed = candidates.map(candidate => ({ candidate, plan: store.plan(candidate), selected: true }));
-  const automatic = { ...source, type: "automatic" as const };
+  const automatic = { ...source, type: "automatic" as const, message: "unreviewed-message-id" };
   assert.equal(await saveLearned(testAccess(store), proposed, automatic), 0);
   const enabled = testAccess(store, { enabled: () => ({ store, config: { ...MEMORY_DEFAULTS, autoCapture: true } }) });
   assert.equal(await saveLearned(enabled, proposed, automatic), 1);
   assert.equal(await saveLearned(enabled, proposed, automatic), 0);
-  const saved = store.search("Flyway")[0];
+  const saved = store.get(store.search("Flyway")[0].id)!;
   assert.equal(saved.sourceType, "automatic");
+  assert.equal(saved.sourceMessage, automatic.message, "retain provenance without marking the batch reviewed");
+  assert.equal(store.learningWatermarks(source.session).size, 0);
+  assert.throws(() => store.saveBatch(proposed, automatic, 500, { session: source.session, entry: automatic.message }), /Only explicitly reviewed/);
   assert.equal(saved.confirmedAt, null);
   assert.equal(store.get(original.id)?.content, "Use Maven.");
 });
@@ -356,4 +464,268 @@ test("Gitleaks independently blocks candidates and fails closed on a scanner err
   catch { t.skip("gitleaks not on PATH for the leak-detection check"); return; }
   await assert.rejects(scanMemoryText(secret, signal, dir), /potential secret/);
   await scanMemoryText("Integration tests use Testcontainers.", signal, dir);
+});
+
+const structured = {
+  key: "kafka.offsets", type: "bugfix", title: "Kafka offset acknowledgment", summary: "Acknowledge only after successful processing.",
+  details: "Parallel rebalance after automatic commits caused skipped messages.",
+  facts: ["Tests cover retries"], tags: ["kafka", "idempotency"], relatedFiles: ["src/PaymentConsumer.java"],
+};
+
+test("structured validation, weighted compact index, full details and per-project ranking", (t) => {
+  const { dir, database, store, close } = fixture(t);
+  t.after(close);
+  const candidate = validateCandidate(structured);
+  assert.equal(candidate.category, "general");
+  assert.equal(validateExtraction(JSON.stringify([structured]), 5)[0].title, candidate.title);
+  assert.throws(() => validateExtraction(JSON.stringify([{ ...structured, summary: undefined }]), 5), /invalid/);
+  for (const bad of [{ type: "unknown" }, { title: "several\nlines" }, { summary: "é".repeat(161) },
+    { relatedFiles: ["../file"] }, { relatedFiles: ["/tmp/file"] }, { tags: Array(9).fill("tag") }, { facts: [null] }]) {
+    assert.throws(() => validateCandidate({ ...structured, ...bad }));
+  }
+  const row = save(store, candidate);
+  const weak = save(store, validateCandidate({ key: "other.kafka", type: "learning", title: "Other offsets", summary: "Compared options.", details: "Compared with kafka." }));
+  assert.deepEqual(store.search("Kafka").map(item => item.id), [row.id, weak.id]);
+  assert.deepEqual(store.search("Kafka", 5, { type: "bugfix", tag: "IDEMPOTENCY", file: "src/PaymentConsumer.java" }).map(item => item.id), [row.id]);
+  assert.deepEqual(store.search("Kafka", 5, { type: "bugfix", pinned: true }), []);
+  const index = store.search("PaymentConsumer")[0];
+  assert.equal(index.id, row.id);
+  assert.equal("details" in index, false);
+  assert.equal("content" in index, false);
+  assert.equal("sourceSession" in index, false);
+  assert.deepEqual(store.get(row.id)?.facts, structured.facts);
+  assert.deepEqual(store.get(row.id)?.relatedFiles, structured.relatedFiles);
+  const originalRank = store.search("Kafka")[0].rank;
+  const otherDir = join(dir, "other");
+  mkdirSync(otherDir);
+  const other = new MemoryStore(database, resolveProject(otherDir));
+  t.after(() => other.close());
+  save(other, candidate);
+  assert.equal(store.search("Kafka")[0].rank, originalRank);
+  assert.equal(other.get(row.id), undefined);
+  const recalled = recallSelection(store, "Kafka", MEMORY_DEFAULTS);
+  assert.match(recalled.text!, /Acknowledge only after successful processing/);
+  assert.doesNotMatch(recalled.text!, /Parallel rebalance|Tests cover retries/);
+  assert.equal(recalled.estimatedTokens, Buffer.byteLength(recalled.text!));
+  assert.equal(recallBlock(store, "nonsuch", MEMORY_DEFAULTS), undefined);
+  assert.equal(recallSelection(store, "nonsuch words rebalance lorem", MEMORY_DEFAULTS).text, undefined, "weak detail-only hit ignored for a long query");
+  assert.equal(recallSelection(store, "Kafka", { maxRecallItems: 1, maxRecallTokens: 256 }).selected.length <= 1, true);
+
+  const edit = validateCandidate({ tags: ["retries"], relatedFiles: ["src/NewPath.java"] }, store.get(row.id));
+  const updated = store.save(edit, source, 500, store.plan(edit, row.id), row.id).memory;
+  assert.equal(updated.id, row.id);
+  assert.deepEqual(store.search("PaymentConsumer"), []);
+  assert.equal(store.search("NewPath")[0].id, row.id);
+  assert.equal(store.search("retries")[0].id, row.id);
+});
+
+test("related and timeline link by signals, never chronology alone, and each operation is project scoped", (t) => {
+  const { dir, database, store, close } = fixture(t);
+  t.after(close);
+  const earlier = save(store, validateCandidate({ type: "discovery", details: "Previous behavior", relatedFiles: structured.relatedFiles }));
+  const anchor = save(store, validateCandidate(structured));
+  const unrelated = fact("deploy.region", "Dublin deployment");
+  const latest = store.save(unrelated, { ...source, session: "other-session" }, 500, store.plan(unrelated)).memory;
+  const related = fact("kafka.tests", "Regression tests for message broker", { tags: ["kafka"] });
+  const tagged = store.save(related, { ...source, session: "different-session" }, 500, store.plan(related)).memory;
+  const rows = store.related(anchor.id)!;
+  assert.ok(rows.some(row => row.id === earlier.id && row.links.includes("file")));
+  assert.ok(rows.some(row => row.id === tagged.id && row.links.includes("tag")));
+  assert.ok(!rows.some(row => row.id === latest.id));
+  const timeline = store.timeline(anchor.id)!;
+  assert.deepEqual(timeline.before.map(row => row.id), [earlier.id]);
+  assert.deepEqual(timeline.after.map(row => row.id), [tagged.id]);
+  assert.deepEqual(store.timeline(anchor.id, 0, 0)?.before, []);
+  const otherDir = join(dir, "other");
+  mkdirSync(otherDir);
+  const other = new MemoryStore(database, resolveProject(otherDir));
+  t.after(() => other.close());
+  assert.equal(other.timeline(anchor.id), undefined);
+  assert.equal(other.related(anchor.id), undefined);
+});
+
+test("learning windows preserve stable branch references, bound and filter evidence including FreeHand edits", () => {
+  const branch: SessionMessage[] = [
+    { id: "turn-start", type: "message", message: { role: "user", content: "Check the failing tests" } },
+    { id: "raw", type: "message", message: { role: "toolResult", toolName: "bash", content: "raw output must stay local\nFAIL: failure after retries" } },
+    { id: "memory", type: "message", message: { role: "toolResult", toolName: "memory", content: "private retrieved memory" } },
+    { id: "old", type: "message", message: { role: "assistant", content: "deleted old content" } },
+    { id: "edit", type: "context_edit", targetId: "old", replacement: null },
+    { id: "advisor", type: "custom_message", message: { role: "assistant", content: "Advisor notes" } },
+    ...Array.from({ length: 20 }, (_, i) => ({ id: `next-${i}`, type: "message", message: { role: "assistant", content: `Test evidence ${i}` } })),
+  ];
+  const windows = [...learningWindows(branch)];
+  assert.equal(windows.length, 2);
+  assert.deepEqual(windows[0].messages[1], { role: "tool evidence (shell excerpt)", text: "FAIL: failure after retries" });
+  assert.doesNotMatch(JSON.stringify(windows), /private retrieved|deleted old|Advisor notes|raw output/);
+  assert.deepEqual([...learningWindows(branch, new Set([windows[0].lastMessage, "other-branch"]))], [windows[1]]);
+  assert.deepEqual([...learningWindows(branch, new Set(["old"]))][0].messages[0], { role: "assistant", text: "Test evidence 0" });
+});
+
+test("incremental learner retries failures and incomplete approvals, then skips a completed branch prefix", async (t) => {
+  const { store, close } = fixture(t);
+  t.after(close);
+  let branch = [{ id: "u1", type: "message", message: { role: "user", content: "Kafka work: fixed acknowledgment and enabled Flyway migrations." } }];
+  let calls = 0;
+  let stopReason = "error";
+  let replies: string[] = [];
+  let output: unknown[] = [structured, candidate2];
+  const seen: string[] = [];
+  const ctx = { hasUI: true, model: {}, ui: { select: async () => replies.shift(), editor: async () => undefined },
+    sessionManager: { getSessionId: () => "learn-session", getBranch: () => branch },
+    modelRegistry: { streamSimple: (_: unknown, data: { messages: { content: string }[] }) => {
+      calls++; seen.push(data.messages[0].content);
+      return { result: async () => ({ stopReason, content: JSON.stringify(output) }) };
+    } } } as unknown as Parameters<typeof learnFromSession>[0];
+  const access = testAccess(store, { confirm: async () => true });
+  // Use the actual displayed row for selection, not a mock candidate ID.
+  Object.assign(ctx.ui, { select: async (_title: string, options: string[]) => {
+    const action = replies.shift();
+    return action === "first" ? options[0] : action;
+  } });
+  const messages: string[] = [];
+  const learn = (arg = "") => learnFromSession(ctx, access, "test extraction", arg, text => messages.push(text));
+  await assert.rejects(learn(), /provider reported an error/);
+  stopReason = "stop";
+  await learn(); // Review cancelled.
+  assert.equal(store.learningWatermarks("learn-session").size, 0);
+  replies = ["first", "Select", "Approve selected"];
+  await learn();
+  assert.equal(store.count(), 1);
+  assert.equal(store.learningWatermarks("learn-session").size, 0);
+  assert.match(messages.at(-1)!, /Unreviewed proposals remain/);
+  replies = ["Select all non-duplicates", "Approve selected"];
+  await learn();
+  assert.equal(store.count(), 2);
+  assert.deepEqual([...store.learningWatermarks("learn-session")], ["u1"]);
+  assert.ok(store.stats().lastLearned);
+  await learn();
+  assert.equal(calls, 4);
+  assert.match(messages.at(-1)!, /No new eligible/);
+  branch = [...branch, { id: "u2", type: "message", message: { role: "user", content: "Today we handled a UI layout." } }];
+  output = [];
+  await learn();
+  assert.doesNotMatch(seen.at(-1)!, /Kafka/);
+  await learn("Kafka");
+  assert.match(seen.at(-1)!, /Kafka/);
+  await learn("--all");
+  assert.match(seen.at(-1)!, /Kafka/);
+  assert.match(seen.at(-1)!, /layout/);
+});
+
+test("headless learning leaves progress unchanged for empty and duplicate-only batches", async (t) => {
+  for (const [label, output, notice] of [
+    ["empty batch", [], /No durable project memories found/],
+    ["duplicate-only batch", [candidate2], /already remembered/],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const { store, close } = fixture(t);
+      t.after(close);
+      save(store, validateCandidate(candidate2));
+      const lastLearned = store.stats().lastLearned;
+      const branch = [{ id: "u1", type: "message", message: { role: "user", content: "Check the Flyway migration." } }];
+      const ctx = { hasUI: false, model: {},
+        sessionManager: { getSessionId: () => "learn-session", getBranch: () => branch },
+        modelRegistry: { streamSimple: () => ({ result: async () => ({ stopReason: "stop", content: JSON.stringify(output) }) }) },
+      } as unknown as Parameters<typeof learnFromSession>[0];
+      const messages: string[] = [];
+      const learn = () => learnFromSession(ctx, testAccess(store), "test extraction", "", text => messages.push(text));
+
+      await learn();
+      assert.match(messages.at(-1)!, notice);
+      assert.equal(store.learningWatermarks("learn-session").size, 0);
+      assert.equal(store.stats().lastLearned, lastLearned);
+
+      Object.assign(ctx, { hasUI: true });
+      await learn();
+      assert.match(messages.at(-1)!, notice);
+      assert.deepEqual([...store.learningWatermarks("learn-session")], ["u1"]);
+    });
+  }
+});
+
+test("checkpoints have bounded structured state, stable IDs and project isolation", (t) => {
+  const { dir, store, database, close } = fixture(t);
+  t.after(close);
+  const factRow = save(store, fact());
+  const draft = validateCheckpoint(JSON.stringify({ task: "Payment retry", completed: ["Add policy"], pending: ["Run tests"],
+    nextSteps: ["npm test"], relatedFiles: ["src/retry.ts"], relatedMemoryIds: [factRow.id] }))!;
+  assert.throws(() => validateCheckpoint(JSON.stringify({ ...draft, relatedFiles: ["/etc/hosts"] })), /invalid checkpoint/);
+  assert.throws(() => validateCheckpoint(JSON.stringify({ ...draft, task: "x".repeat(400) })), /invalid checkpoint/);
+  const one = store.saveCheckpoint(draft, "pi-session", "entry-id", 2);
+  const two = store.saveCheckpoint({ ...draft, task: "Other checkpoint" }, "pi-session-2", undefined, 2);
+  assert.equal(store.getCheckpoint()?.id, two.id);
+  assert.equal(store.getCheckpoint(one.id)?.sourceMessage, "entry-id");
+  assert.equal(store.stats().checkpointCount, 2);
+  assert.throws(() => store.saveCheckpoint(draft, "pi-session", undefined, 2), /capacity/);
+  assert.deepEqual(store.search("Payment retry"), []);
+  const otherDir = join(dir, "other");
+  mkdirSync(otherDir);
+  const other = new MemoryStore(database, resolveProject(otherDir));
+  t.after(() => other.close());
+  assert.equal(other.getCheckpoint(one.id), undefined);
+  assert.deepEqual(other.listCheckpoints(), []);
+  assert.throws(() => other.saveCheckpoint(draft, "pi-session", undefined, 2), /Related memory changed/);
+  store.finishLearning({ session: "pi-session", entry: "entry-id" });
+  assert.deepEqual([...other.learningWatermarks("pi-session")], []);
+});
+
+test("consolidation previews, preserves provenance, and refuses pinned, concurrent, or cross-project archives", async (t) => {
+  const dir = temp(t);
+  const path = join(dir, "memory.db");
+  const project = resolveProject(dir);
+  priorDatabase(path, project);
+  const legacy = new DatabaseSync(path);
+  legacy.exec(`INSERT INTO memories(project_id, key, category, content, normalized, importance, pinned, source_type,
+    source_session, created_at, updated_at) SELECT project_id, key || '.duplicate', category, content, normalized, 3, 0,
+    source_type, 'second-source', created_at, updated_at FROM memories WHERE id = 42`);
+  legacy.close();
+  const store = new MemoryStore(path, project);
+  t.after(() => store.close());
+  const otherDir = join(dir, "other");
+  mkdirSync(otherDir);
+  const other = new MemoryStore(path, resolveProject(otherDir));
+  t.after(() => other.close());
+  const stale = consolidationPlan(store.list()).archive;
+  assert.equal(stale.length, 1);
+  assert.throws(() => other.archiveDuplicates(stale), /changed since review/);
+  const redundant = stale[0].redundant.id;
+  const output: string[] = [];
+  const tell = (text: string) => output.push(text);
+  await consolidate(testAccess(store, { confirm: async () => false }), tell);
+  assert.equal(store.search("Gradle").length, 2);
+  assert.match(output.join("\n"), /Retain #42; archive equivalent/);
+  await assert.rejects(consolidate(testAccess(store, { confirm: async () => { store.pin(redundant, true); return true; } }), tell), /changed since review/);
+  assert.equal(consolidationPlan(store.list()).archive.length, 0, "pinned observations are never archived");
+  store.pin(redundant, false);
+  const beforeArchive = store.get(redundant);
+  const snapshot = store.recentSnapshot(2);
+  await consolidate(testAccess(store, { confirm: async () => true }), tell);
+  assert.deepEqual(store.search("Gradle").map(row => row.id), [42]);
+  assert.deepEqual(store.snapshotRows(snapshot).map(row => row.id), [42]);
+  assert.deepEqual(store.recentSnapshot(2).map(row => row.id), [42]);
+  assert.deepEqual(store.mergedFrom(42), [redundant]);
+  assert.equal(store.get(redundant)?.sourceSession, "second-source");
+  assert.equal(store.get(redundant)?.createdAt, stamp);
+  assert.equal(store.get(redundant)?.updatedAt, beforeArchive?.updatedAt);
+  assert.equal(store.count(), 2, "archive is not deletion");
+});
+
+test("secret scans cover all structured observation fields before approval or storage", async (t) => {
+  const { store, close } = fixture(t);
+  t.after(close);
+  const potentialSecret = "MOCK_BLOCKED_SECRET";
+  let approvals = 0;
+  const access = testAccess(store, {
+    scan: async text => { if (text.includes(potentialSecret)) throw new Error("Scan blocked potential secret"); },
+    confirm: async () => { approvals++; return true; },
+  });
+  for (const extra of [{ title: potentialSecret }, { summary: potentialSecret }, { details: potentialSecret },
+    { facts: [potentialSecret] }, { tags: [potentialSecret] }, { relatedFiles: [`src/${potentialSecret}.ts`] }]) {
+    const candidate = validateCandidate({ ...structured, ...extra });
+    await assert.rejects(writeMemory(access, { candidate, source, authorize: "tool" }), /potential secret/);
+    await assert.rejects(reviewMemories(access, [candidate]), /potential secret/);
+  }
+  assert.equal(approvals, 0);
+  assert.equal(store.count(), 0);
 });

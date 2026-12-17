@@ -1,20 +1,22 @@
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { checkpointContext, createCheckpoint } from "./checkpoints.ts";
+import { consolidate } from "./consolidation.ts";
 import { resolveReviewerModelSpec } from "../model-list.ts";
 import { selectModel } from "../model-picker.ts";
-import { setMemoryLearnerModel, setMemorySetting, type memorySettingsPaths, type MemorySettings } from "./config.ts";
+import { setMemoryLearnerModel, setMemorySetting, type memorySettingsPaths, type MemoryConfig, type MemorySettings } from "./config.ts";
 import { confirmAction, forgetMemory, writeMemory, type Access } from "./operations.ts";
 import { cleanText, memoryId, validateCandidate, type Memory, type Source } from "./records.ts";
-import { serializeRecall } from "./retrieval.ts";
+import { checkpointReference, fullObservation, indexLine, recallSelection, type recentSelection, serializeRecall } from "./retrieval.ts";
 
 const COMMANDS = [
-  "on", "off", "inherit", "global on", "global off", "auto on", "auto off", "model", "model reset",
-  "learn", "bootstrap", "bootstrap-deep", "remember", "list", "search", "recall", "show", "edit", "forget", "pin", "unpin", "clear", "stats", "export", "export json", "export markdown",
+  "on", "off", "inherit", "global on", "global off", "master on", "master off", "recall on", "recall off", "recent on", "recent off", "recent count", "auto on", "auto off", "model", "model reset",
+  "learn", "learn --all", "timeline", "preview", "checkpoint", "checkpoints", "resume", "consolidate", "bootstrap", "bootstrap-deep", "remember", "list", "search", "recall", "show", "edit", "forget", "pin", "unpin", "clear", "stats", "export", "export json", "export markdown",
 ];
 
 export const memoryCompletions = (prefix: string) => COMMANDS.filter(value => value.startsWith(prefix)).map(value => ({ value, label: value }));
-const HELP = "Use /memory on|off|inherit, global on|off, auto on|off, model [<provider/model>|reset], remember <text>, learn [topic], bootstrap|bootstrap-deep, list, search|recall <query>, show|edit|forget|pin|unpin <id>, clear, stats, or export [json|markdown].";
+const HELP = "Use /memory on|off|inherit, global|master|auto|recall on|off, recent on|off|count <n>, model [<provider/model>|reset], remember <text>, learn [topic|--all], bootstrap|bootstrap-deep, list, search|recall|preview <query>, timeline <id>, checkpoint|checkpoints|resume [id]|consolidate, show|edit|forget|pin|unpin <id>, clear, stats, or export [json|markdown].";
 
 export function memoryNotice(ctx: ExtensionCommandContext, text: string, type: "info" | "warning" | "error" = "info") {
   if (ctx.hasUI) ctx.ui.notify(text, type);
@@ -24,7 +26,7 @@ export function memoryNotice(ctx: ExtensionCommandContext, text: string, type: "
 const expired = (memory: Memory) => memory.expiresAt !== null && Date.parse(memory.expiresAt) <= Date.now();
 
 function summary(memory: Memory) {
-  return `#${memory.id} ${memory.pinned ? "[pinned] " : ""}${expired(memory) ? "[expired] " : ""}${memory.category} · ${memory.key} — ${memory.content.replace(/\s+/g, " ").slice(0, 120)}`;
+  return `${indexLine(memory)}${memory.pinned ? " [pinned]" : ""}${expired(memory) ? " [expired]" : ""}${memory.archivedInto ? ` [archived into #${memory.archivedInto}]` : ""}`;
 }
 
 function exportMemories(memoryDir: string, rows: Memory[], format: "json" | "markdown") {
@@ -45,6 +47,9 @@ interface CommandState {
   memoryDir: string;
   settings(): MemorySettings;
   refreshStatus(): void;
+  queueResume(id: number): void;
+  pendingResume(): number | undefined;
+  recent(config: MemoryConfig, excluded: ReadonlySet<number>): ReturnType<typeof recentSelection> | undefined;
   learn(mode: "learn" | "bootstrap" | "bootstrap-deep", topic: string): Promise<void>;
 }
 
@@ -55,17 +60,31 @@ export async function memoryCommand(args: string, state: CommandState) {
   const value = args.trim().slice(verb.length).trim();
   if (!verb) {
     const { global, projectEnabled, enabled } = settings();
-    return tell(`Memory: ${enabled ? (global.autoCapture ? "auto" : "on") : "off"} · global default ${global.enabled ? "on" : "off"} · project ${projectEnabled === undefined ? "inherit" : projectEnabled ? "on" : "off"} · recall ${global.autoRecall ? "on" : "off"}\n${HELP}`);
+    return tell(`Memory: ${enabled ? (global.autoCapture ? "auto" : "on") : "off"} · master ${global.masterEnabled ? "on" : "off"} · global default ${global.enabled ? "on" : "off"} · project ${projectEnabled === undefined ? "inherit" : projectEnabled ? "on" : "off"} · recall ${global.autoRecall ? "on" : "off"} · recent ${global.autoRecent ? "on" : "off"} (${global.recentCount})\n${HELP}`);
   }
   if (["on", "off", "inherit"].includes(verb) && !value) {
     setMemorySetting(paths, "project", "enabled", verb === "inherit" ? undefined : verb === "on");
     refreshStatus();
     return tell(`Project memory setting: ${verb}. Effective memory: ${settings().enabled ? "on" : "off"}.`);
   }
-  if ((verb === "global" || verb === "auto") && (value === "on" || value === "off")) {
-    setMemorySetting(paths, "global", verb === "auto" ? "autoCapture" : "enabled", value === "on");
+  const globalSwitches = { global: "enabled", master: "masterEnabled", auto: "autoCapture", recall: "autoRecall" } as const;
+  if (Object.hasOwn(globalSwitches, verb) && (value === "on" || value === "off")) {
+    setMemorySetting(paths, "global", globalSwitches[verb as keyof typeof globalSwitches], value === "on");
     refreshStatus();
-    return tell(`Global memory ${verb === "auto" ? "automatic learning" : "default"}: ${value}.`);
+    const labels = { global: "default", master: "master switch", auto: "automatic learning", recall: "automatic recall" } as const;
+    return tell(`Global memory ${labels[verb as keyof typeof labels]}: ${value}.`);
+  }
+  if (verb === "recent") {
+    if (value === "on" || value === "off") {
+      setMemorySetting(paths, "global", "autoRecent", value === "on");
+      refreshStatus();
+      return tell(`Global recent memory: ${value}.`);
+    }
+    const count = /^count\s+(\d+)$/.exec(value)?.[1];
+    if (count === undefined) throw new Error("Usage: /memory recent on|off|count <n> (1 to 25)");
+    setMemorySetting(paths, "global", "recentCount", Number(count));
+    refreshStatus();
+    return tell(`Global recent memory count: ${Number(count)}.`);
   }
   if (verb === "model") {
     let spec: string | undefined;
@@ -104,8 +123,14 @@ export async function memoryCommand(args: string, state: CommandState) {
     case "stats":
     case "list": {
       if (value) break;
+      if (verb === "stats" && !settings().enabled) return tell("Project memory: off. Storage not opened; use /memory for effective configuration.");
       const { store, config } = access.enabled();
-      if (verb === "stats") return tell(`Project memory: ${store.count()}/${config.maxMemoriesPerProject} entries (${store.countExpired()} expired) · ${store.fts ? "FTS5" : "keyword fallback"} · recall up to ${config.maxRecallItems} entries / ${config.maxRecallTokens} tokens.`);
+      if (verb === "stats") {
+        const stats = store.stats();
+        return tell(`Project memory: ${store.count()}/${config.maxMemoriesPerProject} entries (${store.countExpired()} expired, ${stats.archived} archived) · ${config.autoCapture ? "automatic" : "manual"} · ${store.fts ? "FTS5" : "keyword fallback"}
+Types: ${stats.counts.map(row => `${row.type} ${row.count}`).join(", ") || "none"} · checkpoints ${stats.checkpointCount} · database + WAL ${stats.databaseBytes} bytes
+Last completed learning: ${stats.lastLearned ?? "none"} · automatic recall ${config.autoRecall ? "on" : "off"}, up to ${config.maxRecallItems} entries / ${config.maxRecallTokens} estimated tokens.`);
+      }
       const rows = store.list(30);
       return tell(rows.length ? `${rows.map(summary).join("\n")}${rows.length < store.count() ? "\nShowing first 30; use search or export for more." : ""}` : "No project memories.");
     }
@@ -115,7 +140,63 @@ export async function memoryCommand(args: string, state: CommandState) {
       const { store, config } = access.enabled();
       const results = store.search(query, verb === "search" ? 25 : config.maxRecallItems);
       if (!results.length) return tell("No matching project memories.");
-      return tell(verb === "search" ? results.map(summary).join("\n") : serializeRecall(results, config) ?? "No matches fit the recall budget. Use /memory search or show.");
+      return tell(verb === "search" ? results.map(indexLine).join("\n") : serializeRecall(results, config) ?? "No matches fit the recall budget. Use /memory search or show.");
+    }
+    case "timeline": {
+      const { store } = access.enabled();
+      const rows = store.timeline(memoryId(value));
+      if (!rows) throw new Error("Memory not found.");
+      const line = (row: typeof rows.anchor) => `${row.createdAt.slice(0, 10)} · ${indexLine(row)}`;
+      return tell([...rows.before.map(line), `Anchor: ${line(rows.anchor)}`, ...rows.after.map(line)].join("\n"));
+    }
+    case "consolidate": {
+      if (value) break;
+      if (!ctx.isIdle()) throw new Error("Wait until Pi is idle before consolidating memories.");
+      return consolidate(access, tell);
+    }
+    case "checkpoint": {
+      if (value) break;
+      if (!ctx.isIdle()) throw new Error("Wait until Pi is idle before creating a checkpoint.");
+      return createCheckpoint(ctx, access, tell);
+    }
+    case "checkpoints": {
+      if (value) break;
+      const rows = access.enabled().store.listCheckpoints();
+      return tell(rows.length ? rows.map(row => `#${row.id} | ${row.createdAt} | ${row.task}`).join("\n") : "No project checkpoints.");
+    }
+    case "resume": {
+      if (!ctx.isIdle()) throw new Error("Wait until Pi is idle before resuming a checkpoint.");
+      const checkpoint = access.enabled().store.getCheckpoint(value ? memoryId(value) : undefined);
+      if (!checkpoint) throw new Error("Checkpoint not found in this project.");
+      state.queueResume(checkpoint.id);
+      return tell(`Checkpoint #${checkpoint.id} queued for your next prompt. Verify the current working tree before continuing.\n${checkpointContext(checkpoint).text}`);
+    }
+    case "preview": {
+      const query = cleanText(value, 2_000);
+      const { enabled, global, projectEnabled } = settings();
+      const configLine = `Memory ${!enabled ? "off" : global.autoCapture ? "automatic" : "manual"} · master ${global.masterEnabled ? "on" : "off"} · global default ${global.enabled ? "on" : "off"} · project ${projectEnabled ?? "inherit"} · recall ${global.autoRecall ? "on" : "off"} · recent ${global.autoRecent ? "on" : "off"} (${global.recentCount}) · budget ${global.maxRecallItems} query items / ${global.maxRecallTokens} estimated tokens per block.`;
+      if (!enabled) return tell(`${configLine} No automatic injection.`);
+      const pending = state.pendingResume();
+      if (!global.autoRecall && !global.autoRecent && pending === undefined) return tell(`${configLine} No automatic injection.`);
+      const { store, config } = access.enabled();
+      const saved = pending === undefined ? undefined : store.getCheckpoint(pending);
+      const checkpoint = saved && checkpointContext(saved);
+      const lines = [configLine];
+      const selection = config.autoRecall ? recallSelection(store, query, config, checkpoint) : undefined;
+      const recent = state.recent(config, new Set(selection?.selected.map(row => row.id)));
+      const reference = selection?.text ?? (checkpoint && checkpointReference(checkpoint, config.maxRecallTokens));
+      if (selection) {
+        const { selected, ranked, estimatedTokens, budgetExcluded, excludedByRelevance } = selection;
+        const ranking = selected.map(row => `#${row.id}: ${ranked.has(row.id) ? `${store.fts ? "FTS" : "keyword"} ${(ranked.get(row.id) ?? 0).toPrecision(3)}` : "not a query match"}${row.pinned ? ", pinned" : ""}`);
+        lines.push(`Query recall: ${selected.length}/${config.maxRecallItems} observations · ${estimatedTokens} estimated tokens (UTF-8 byte budget) · ${ranking.join("; ") || "no selected observations"}${excludedByRelevance ? ` · ${excludedByRelevance} below relevance threshold` : ""}${budgetExcluded.length ? ` · over item/byte budget: ${budgetExcluded.join(", ")}` : ""}`);
+      } else if (reference) lines.push(`${Buffer.byteLength(reference)} estimated tokens (explicit resume only)`);
+      if (reference) lines.push(reference);
+      if (config.autoRecent) {
+        lines.push(recent ? `Recent snapshot: ${recent.selected.length}/${config.recentCount} observations · ${recent.estimatedTokens} estimated tokens (UTF-8 byte budget)` : "Recent snapshot unavailable.");
+        if (recent?.text) lines.push(recent.text);
+      }
+      if (!reference && !recent?.text) lines.push("No memory context would be injected.");
+      return tell(lines.join("\n"));
     }
     case "show":
     case "edit": {
@@ -123,7 +204,7 @@ export async function memoryCommand(args: string, state: CommandState) {
       const id = memoryId(value);
       const row = store.get(id);
       if (!row) throw new Error("Memory not found.");
-      if (verb === "show") return tell(`#${id} · ${row.key} · ${row.category} · importance ${row.importance}${row.pinned ? " · pinned" : ""}\n${row.content}\nSource: ${row.sourceType} · updated ${row.updatedAt}${row.expiresAt ? ` · ${expired(row) ? "expired" : "expires"} ${row.expiresAt}` : ""}`);
+      if (verb === "show") return tell(fullObservation(row, store.mergedFrom(id)));
       if (!ctx.hasUI) throw new Error("Editing requires an interactive session.");
       const deadline = AbortSignal.timeout(5 * 60_000);
       const content = await ctx.ui.editor(`Edit memory #${id} · ${row.key}`, row.content);

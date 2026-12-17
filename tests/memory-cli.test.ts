@@ -13,7 +13,11 @@ interface Message { role: string; content?: string | { text?: string }[] }
 interface Request { model: string; messages: Message[]; tools?: { function: { name: string } }[] }
 const content = (message?: Message): string => typeof message?.content === "string" ? message.content : message?.content?.map(part => part.text ?? "").join("\n") ?? "";
 const extension = (name: string) => fileURLToPath(new URL(`../extensions/${name}.ts`, import.meta.url));
-const extracted = [{ key: "tests.integration", category: "convention", content: "Integration tests use Testcontainers." }];
+const extracted = [{ key: "tests.integration", type: "convention", title: "Integration tests use Testcontainers.",
+  summary: "Run the integration suite with disposable services.", details: "Integration tests use Testcontainers. Start the Docker runtime before integration tests.",
+  tags: ["testing", "containers"], relatedFiles: ["tests/integration.ts"] }];
+const checkpoint = { task: "Implement payment retries", completed: ["Defined retry policy"], pending: ["Run payment integration tests"],
+  nextSteps: ["Verify the retry behavior"], relatedFiles: ["src/PaymentConsumer.java"] };
 
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "pi-memory-cli-"));
@@ -42,7 +46,8 @@ esac
     const planning = messages.some(message => /from availablePaths/.test(content(message)));
     const bootstrapping = messages.some(message => /bounded snapshot of the Git index/.test(content(message)));
     const learning = messages.some(message => /extract durable project knowledge/.test(content(message)));
-    let answer = learning ? JSON.stringify(extracted) : "Mock response.";
+    const checkpointing = messages.some(message => /Produce a snapshot of ongoing work/.test(content(message)));
+    let answer = checkpointing ? JSON.stringify(checkpoint) : learning ? JSON.stringify(extracted) : "Mock response.";
     if (planning) {
       const paths = JSON.parse(user).availablePaths as string[];
       answer = JSON.stringify(paths.slice(0, 1));
@@ -52,15 +57,19 @@ esac
       answer = JSON.stringify([{ key: "bootstrap.evidence", category: "convention", content: "Mock fact from repository evidence.", evidence: files.at(-1)?.path }]);
     }
     const toolName = user.includes("call context") ? "context" : "memory";
-    const callTool = !planning && !learning && !messages.slice(messages.findLastIndex(message => message.role === "user") + 1).some(message => message.role === "tool") &&
-      (user.includes("tool request") || user.includes("call context")) && tools?.some(tool => tool.function?.name === toolName);
+    const memoryRead = /read memory (search|get|timeline|related|checkpoint)(?: (\d+))?/.exec(user);
+    const readId = Number(memoryRead?.[2] ?? "1");
+    const memoryArgs = memoryRead && (memoryRead[1] === "search" ? { action: "search", query: "Testcontainers", filters: { tag: "testing" } } :
+      memoryRead[1] === "get" ? { action: "get", ids: [readId] } : { action: memoryRead[1], id: readId });
+    const callTool = !planning && !learning && !checkpointing && !messages.slice(messages.findLastIndex(message => message.role === "user") + 1).some(message => message.role === "tool") &&
+      (user.includes("tool request") || user.includes("call context") || memoryRead) && tools?.some(tool => tool.function?.name === toolName);
     const choice = callTool ? {
       index: 0,
       delta: { role: "assistant", tool_calls: [{
         index: 0, id: "call_memory_test", type: "function",
         function: { name: toolName, arguments: JSON.stringify(toolName === "context" ? { action: "list" } :
-          user.includes("disabled") ? { action: "recall", query: "Gradle" } :
-            { action: "remember", content: user.includes("approve") ? "Testing uses JUnit." : "Unsolicited memory attempt." }) },
+          memoryArgs ?? (user.includes("disabled") ? { action: "recall", query: "Gradle" } :
+            { action: "remember", content: user.includes("approve") ? "Testing uses JUnit." : "Unsolicited memory attempt." })) },
       }] },
       finish_reason: "tool_calls",
     } : {
@@ -119,6 +128,12 @@ test("Pi slash commands install independently; FreeHand retains ephemeral recall
     assert.equal(messages.map(content).join("\n").match(/<project_memory>/g)?.length, 1);
     assert.match(content(messages.find(message => message.role === "user" && content(message).includes("Gradle call context"))), /The project uses Gradle/);
   }
+  const firstOrderRequests = f.requests.length;
+  await f.run(["Gradle call context"], { names: ["freehand-like", "memory", "gitleaks-guard", "litellm"], extra: [] });
+  assert.equal(f.requests.length, firstOrderRequests + 2, "manual mode never adds a learner call");
+  for (const { messages } of f.requests.slice(firstOrderRequests)) {
+    assert.equal(messages.map(content).join("\n").match(/<project_memory>/g)?.length, 1);
+  }
   const sessionFiles = (await readdir(f.sessions)).filter(file => file.endsWith(".jsonl"));
   assert.ok(sessionFiles.length > 0, "expected a saved Pi session to check for injected memory");
   for (const file of sessionFiles) {
@@ -126,6 +141,10 @@ test("Pi slash commands install independently; FreeHand retains ephemeral recall
   }
   const localOff = await independent("/memory off", "/memory global on", "/memory list");
   assert.match(localOff.stderr, /Memory is disabled/, "global on must preserve the project opt-out");
+  const hardOff = await independent("/memory on", "/memory master off", "/memory preview Gradle", "/memory remember Another fact.");
+  assert.match(hardOff.stderr, /master off/);
+  assert.match(hardOff.stderr, /Memory is disabled/, "master off takes priority over an explicit project on");
+  await independent("/memory master on", "/memory off");
   const other = join(f.dir, "other-project");
   await mkdir(other);
   const isolated = await f.run(["/memory list", "Gradle"], { cwd: other });
@@ -199,7 +218,7 @@ test("bootstrap and bootstrap-deep preview cited proposals in a new Pi session w
   assert.deepEqual(JSON.parse(await readFile(settings, "utf8")).memory.learner, { thinking: "off", maxFactsPerRun: 3 });
 });
 
-test("native RPC dialogs authorize just the requested operation; extension-originated runs cannot prompt for writes", { timeout: 18_000 }, async (t) => {
+test("native RPC authorizes scoped memory writes and checkpoints; explicit resume survives across Pi sessions", { timeout: 40_000 }, async (t) => {
   const f = await fixture(t);
   await writeFile(join(f.agentDir, "settings.json"), JSON.stringify({ memory: { enabled: true } }));
   const nested = join(f.dir, "nested.ts");
@@ -282,9 +301,88 @@ test("native RPC dialogs authorize just the requested operation; extension-origi
   assert.equal(await savedModel(), `${f.provider}/learner`);
   await pickMemoryModel("pick-session-default", "(Use session default)");
   assert.equal(await savedModel(), undefined);
+  const checkpointCommand = async (id: string, approve: boolean) => {
+    send({ id, type: "prompt", message: "/memory checkpoint" });
+    let confirmed = false;
+    await until(event => event.type === "response" && event.id === id, event => {
+      if (event.method !== "confirm") return;
+      assert.match(event.title ?? "", /Save this project checkpoint/);
+      assert.match(event.message ?? "", /Pending: Run payment integration tests/);
+      send({ type: "extension_ui_response", id: event.id, confirmed: approve });
+      confirmed = true;
+    });
+    assert.equal(confirmed, true);
+  };
+  await checkpointCommand("cancel-checkpoint", false);
+  assert.match((await f.run(["/memory checkpoints"])).stderr, /No project checkpoints/);
+  await checkpointCommand("save-checkpoint", true);
+  assert.match((await f.run(["/memory checkpoints"])).stderr, /#1.*Implement payment retries/);
+  const from = f.requests.length;
+  const continuity = await f.run(["/memory recall off", "/memory resume 1", "/memory preview Continue", "Continue", "Check progress"],
+    { names: ["freehand-like", "memory", "litellm"], extra: [] });
+  assert.match(continuity.stderr, /explicit resume only/);
+  assert.match(continuity.stderr, /queued for your next prompt/);
+  const resumeReference = f.requests[from].messages.map(content).join("\n");
+  assert.match(resumeReference, /Resume checkpoint #1: verify the working tree/);
+  assert.match(resumeReference, /Run payment integration tests/);
+  assert.doesNotMatch(f.requests[from + 1].messages.map(content).join("\n"), /Resume checkpoint|<project_memory>/);
+  for (const file of (await readdir(f.sessions)).filter(file => file.endsWith(".jsonl"))) {
+    assert.doesNotMatch(await readFile(join(f.sessions, file), "utf8"), /Resume checkpoint|<project_memory>/);
+  }
+  await f.run(["/memory resume 1", "/memory master off", "/memory master on", "Continue"]);
+  assert.doesNotMatch(f.requests.at(-1)!.messages.map(content).join("\n"), /Resume checkpoint/, "master off clears a queued resume");
+  await f.run(["read memory search"]);
+  const search = content(f.requests.at(-1)!.messages.findLast(message => message.role === "tool"));
+  assert.match(search, /#2.*convention.*Testcontainers/);
+  assert.doesNotMatch(search, /Start the Docker runtime/);
+  await f.run(["read memory get 2"]);
+  assert.match(content(f.requests.at(-1)!.messages.findLast(message => message.role === "tool")), /Start the Docker runtime/);
+  await f.run(["read memory checkpoint 1"]);
+  assert.match(content(f.requests.at(-1)!.messages.findLast(message => message.role === "tool")), /Historical work state.*Verify the working tree/);
+  const outsider = join(f.dir, "outside");
+  await mkdir(outsider);
+  assert.match((await f.run(["/memory resume 1", "read memory get 2"], { cwd: outsider })).stderr, /Checkpoint not found/);
+  assert.match(content(f.requests.at(-1)!.messages.findLast(message => message.role === "tool")), /not found in this project/);
   const memories = await f.run(["/memory list"]);
   assert.match(memories.stderr, /Testing uses JUnit/);
   assert.match(memories.stderr, /Integration tests use Testcontainers/);
   assert.match(memories.stderr, /Mock fact from repository evidence/);
   assert.doesNotMatch(memories.stderr, /Unsolicited memory attempt/);
+});
+
+test("Pi recent snapshots are session-stable, independently budgeted, and ephemeral", { timeout: 25_000 }, async (t) => {
+  const f = await fixture(t);
+  await f.run(["/memory on", "/memory recall off", "/memory remember Use Gradle for builds.", "/memory remember Flyway manages database migrations."]);
+  const result = await f.run([
+    "/memory", "No snapshot yet", "/memory recent count 1", "/memory recent on", "First turn",
+    "/memory remember Testcontainers runs integration tests.", "Second turn", "Third turn",
+    "/memory recent count 0", "Still the old snapshot", "/memory recent count 2", "/memory preview Check progress", "Check progress",
+    "/memory recall on", "Flyway", "/memory master off", "Master switch off", "/memory master on", "/memory recall off",
+    "/memory recent off", "Recent mode off",
+  ], { extra: [] });
+  const user = (index: number) => content(f.requests[index].messages.findLast(message => message.role === "user"));
+  assert.match(result.stderr, /recent off \(10\)/);
+  assert.match(result.stderr, /1.*25/);
+  assert.doesNotMatch(user(0), /<project_memory_recent>/);
+  for (const index of [1, 2, 3, 4]) {
+    assert.match(user(index), /<project_memory_recent>[\s\S]*Flyway manages database migrations/);
+    assert.doesNotMatch(user(index), /Gradle|Testcontainers/);
+  }
+  assert.match(result.stderr, /Recent snapshot: 2\/2/);
+  assert.match(user(5), /<project_memory_recent>[\s\S]*Testcontainers[\s\S]*Flyway/);
+  assert.match(user(6), /<project_memory>[\s\S]*Flyway/);
+  assert.match(user(6), /<project_memory_recent>[\s\S]*Testcontainers/);
+  assert.equal(user(6).match(/id="2"/g)?.length, 1);
+  assert.doesNotMatch(user(7), /<project_memory(?:_recent)?>/);
+  assert.doesNotMatch(user(8), /<project_memory(?:_recent)?>/);
+  await f.run(["/memory recent on"]);
+  await f.run(["/memory remember Vitest runs unit tests.", "A new session"], { extra: [] });
+  assert.match(user(9), /<project_memory_recent>[\s\S]*Testcontainers[\s\S]*Flyway/);
+  assert.doesNotMatch(user(9), /Vitest/, "initial snapshot was taken before the first prompt or save command");
+  await f.run(["/memory off", "Project memory off", "/memory on", "Project memory on"]);
+  assert.doesNotMatch(user(10), /<project_memory_recent>/);
+  assert.match(user(11), /<project_memory_recent>[\s\S]*Vitest[\s\S]*Testcontainers/);
+  for (const file of (await readdir(f.sessions)).filter(file => file.endsWith(".jsonl"))) {
+    assert.doesNotMatch(await readFile(join(f.sessions, file), "utf8"), /<project_memory(?:_recent)?>/);
+  }
 });

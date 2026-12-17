@@ -161,7 +161,7 @@ Add a `router` block to `~/.pi/agent/litellm.json`. Replace the decision model a
 
 ### Memory
 
-Memory keeps durable facts, decisions, conventions, commands, and verified findings in a local SQLite database. **Memory is off by default.** Projects inherit the global setting unless explicitly set to on or off. Even after enabling it, Pi does not create memories from normal conversations unless you opt into automatic learning. Each trusted Git worktree has its own memory, shared by its subdirectories. Separate clones and worktrees are isolated; outside Git, the canonical working directory is the project.
+Memory keeps durable project observations in a local SQLite database: a title and summary for quick lookup, with details, facts, tags, related files, and provenance available on demand. **Memory is off by default.** Projects inherit the global default unless explicitly set to on or off. A separate global master switch can disable every project regardless of its override. Even after enabling it, Pi does not create memories from normal conversations unless you opt into automatic learning. Each trusted Git worktree has its own memory, shared by its subdirectories. Separate clones and worktrees are isolated; outside Git, the canonical working directory is the project.
 
 Install only Memory (the Gitleaks **binary** is required for writes and learning, but the guard extension is optional):
 
@@ -195,7 +195,13 @@ What build conventions does this project use?
 
 A natural-language request asks Pi to propose a change; **the tool call cannot authorize its own write**. Pi shows exactly what would be saved, updated, or forgotten, and approval applies only to that operation. Use `/memory remember <text>` to store the supplied text directly, without a learner call. Submit tool-based memory requests as a fresh prompt once Pi is idle, not as a queued follow-up. Identical normalized facts are reported as already remembered. Stable key conflicts and very close matches are proposed as updates rather than silently overwritten; the store never evicts older rows to make room.
 
-`/memory learn [topic]` uses recent user and assistant text on the current session branch, not tool logs or raw history. It scans the bounded excerpt locally before sending it to the configured Pi model, then validates and scans the proposed facts. In the review, open a candidate to inspect or edit its text and see the previous value for conflicts. Select individual candidates or select all, then approve. Noninteractive print mode only previews candidates (on stderr); an RPC client can approve via Pi's extension UI protocol.
+`/memory learn` reads the current Pi branch, starting at its last successfully reviewed batch. It sends bounded user/assistant excerpts and selected short shell diagnostics, not raw tool logs, advisor/reviewer activity, or injected memory. FreeHand-hidden content is excluded. It scans evidence locally before sending it to the learner provider, then validates and scans proposed observations. Review distinguishes new entries, duplicates, and possible updates. Cancellation, failures, and partial approvals do not advance the cursor; approved entries from a partial review are not written again on retry. Noninteractive print mode only previews proposals; RPC can approve using Pi’s extension UI protocol.
+
+Use `/memory learn Kafka retries` to select the most relevant bounded window from earlier on the branch without advancing the normal cursor. `/memory learn --all` starts at the beginning, processing up to eight bounded windows per invocation; use `/memory learn` to continue from the last completed window. A normal invocation processes one window and tells you if more remain. This is not a full transcript replay: oversized entries and irrelevant tool output may be omitted.
+
+#### Save and resume work
+
+`/memory checkpoint` drafts a work snapshot from recent scanned Pi session excerpts. Confirm it to save the task, completed work, pending work, next steps, and related files or memories. `/memory checkpoints` lists saved snapshots and their dates. `/memory resume` picks the latest, and `/memory resume <id>` chooses a specific one. Resume queues historical context for the next user prompt in the current Pi session; it does not start a turn or persist the injected text. Verify the working tree before continuing. Checkpoints never appear in ordinary memory searches and are never created or resumed automatically. At capacity, Memory refuses new checkpoints rather than evicting old ones.
 
 #### Seed memory in a new repository
 
@@ -208,13 +214,19 @@ Both commands read the **Git index**: staged changes are included, unstaged chan
 | `/memory` | Effective configuration and help |
 | `/memory on`, `off`, `inherit` | Set this project's preference or clear its override |
 | `/memory global on`, `/memory global off` | Set the default for all projects without an explicit override |
+| `/memory master on`, `/memory master off` | Restore normal inheritance or disable every project |
+| `/memory recall on`, `/memory recall off` | Independently enable or disable automatic recall |
+| `/memory recent on`, `/memory recent off`, `/memory recent count <n>` | Toggle the recent observation snapshot or set its maximum (1–25, default 10) |
 | `/memory auto on`, `/memory auto off` | Opt into or out of automatic learning in enabled projects |
 | `/memory model [<provider/model>\|reset]` | Open the learner model picker, set a model directly, or restore the session default |
-| `/memory remember <text>`, `/memory learn [topic]` | Direct save or model-assisted review of this session |
+| `/memory remember <text>`, `/memory learn [topic\|--all]` | Direct save, incremental review, topic focus, or explicit reanalysis |
 | `/memory bootstrap`, `/memory bootstrap-deep` | Seed memory from the Git index; deep mode also explores selected source and tests |
-| `/memory list`, `/memory stats` | List recent/high-priority entries, or check usage and search mode |
-| `/memory search <query>`, `/memory recall <query>` | List keyword matches or display bounded full references |
-| `/memory show <id>`, `/memory edit <id>` | Inspect an entry or open an editor |
+| `/memory list`, `/memory stats` | Inspect entries, counts by type, checkpoints, total DB size, learning timestamp and budgets |
+| `/memory search <query>`, `/memory recall <query>` | List compact matches or show their bounded reference form |
+| `/memory timeline <id>`, `/memory preview <query>` | Show related observations in date order, or preview automatic injection and its rank/budget |
+| `/memory checkpoint`, `/memory checkpoints`, `/memory resume [id]` | Draft/approve, list, or queue a work snapshot |
+| `/memory consolidate` | Report overlaps, possible conflicts and expired observations; archive exact duplicates only after confirmation |
+| `/memory show <id>`, `/memory edit <id>` | Inspect an entry or edit its details; authored titles and summaries are kept |
 | `/memory pin <id>`, `/memory unpin <id>` | Change recall priority |
 | `/memory forget <id>`, `/memory clear` | Confirm deletion of an entry or all entries in the current project |
 | `/memory export [json\|markdown]` | Write a private export file and show its path (default JSON) |
@@ -227,13 +239,17 @@ Global `settings.json` in Pi's agent directory (defaults shown):
 {
   "memory": {
     "enabled": false,
+    "masterEnabled": true,
     "autoCapture": false,
     "autoRecall": true,
+    "autoRecent": false,
+    "recentCount": 10,
     "confirmLearning": true,
     "confirmOverwrite": true,
     "maxRecallTokens": 1200,
     "maxRecallItems": 8,
     "maxMemoriesPerProject": 500,
+    "maxCheckpointsPerProject": 50,
     "learner": {
       "model": null,
       "thinking": "low",
@@ -244,19 +260,24 @@ Global `settings.json` in Pi's agent directory (defaults shown):
 }
 ```
 
-Use `/memory global on` to enable Memory in all new and existing projects that inherit the global default. `/memory on` enables just this project even when the global setting is off; `/memory off` disables just this project even when the global setting is on. `/memory inherit` clears the override. In `.pi/settings.json` at the Git root (or working directory for a non-Git project), set `"memory": { "enabled": true }` or `false` to override, or omit `enabled` to inherit. This block only controls project enablement; automatic learning and model options are global. Changes are read on the next operation without a restart; the footer refreshes on a request or a Memory command. Disabling Memory stops future model operations, recall and learning but does not delete memories or remove information already present in an existing session. In a trusted project, confirmed `forget` and `clear` are still allowed while disabled. Other data-management operations, including editing and pinning, require memory to be enabled.
+Use `/memory global on` to enable Memory in all new and existing projects that inherit the global default. `/memory on` enables just this project even when the global setting is off; `/memory off` disables just this project even when the global setting is on. `/memory inherit` clears the override. In `.pi/settings.json` at the Git root (or working directory for a non-Git project), set `"memory": { "enabled": true }` or `false` to override, or omit `enabled` to inherit. This block only controls project enablement; automatic learning and model options are global. `memory.masterEnabled: false` (or `/memory master off`) wins over both the default and any project override. Re-enable the master switch without losing those preferences. Changes are read on the next operation without a restart; the footer refreshes on a request or a Memory command. Disabling Memory stops future model operations, recall and learning but does not delete memories or remove information already present in an existing session. In a trusted project, confirmed `forget` and `clear` are still allowed while disabled. Other data-management operations, including editing and pinning, require memory to be enabled.
 
 `learner.model: null` uses the session model. Use `/memory model` to open Pi’s model picker or `/memory model <provider/model>` to set the global learner model directly. The picker’s “Use session default” option and `/memory model reset` both clear the override. This changes the model for `/memory learn`, both bootstrap commands, and automatic learning, not the current chat model. Learning sends a bounded, scanned excerpt to that model's provider and may incur normal model charges. No model is called for direct saves or keyword recall. `confirmLearning: false` skips the extra batch confirmation, not review/selection and explicit approval. `confirmOverwrite: false` permits an explicitly requested slash-command overwrite of an unpinned memory without the extra dialog; it does not bypass tool or learner update approval.
 
-With `autoCapture: true`, Pi can learn **new** facts from completed interactive requests, at most once every two minutes per Pi process. It skips nested/extension-started, RPC and print runs, never replaces existing entries, and respects project trust and effective enablement. There is no daemon or shutdown capture. Automatic recall is separate: it uses keywords, priority and pins, excludes expired facts, and injects current-request reference text without adding it to saved session history. The `maxRecallTokens` guard uses a conservative UTF-8 byte budget rather than a provider-specific tokenizer. The model still sees the recalled text and may refer to it in its replies.
+With `autoCapture: true`, Pi can learn **new** facts from completed interactive requests, at most once every two minutes per Pi process. It skips nested/extension-started, RPC and print runs, never replaces existing entries, and respects project trust and effective enablement. There is no daemon or shutdown capture. Automatic recall is separate: it uses weighted FTS5 (title and tags rank above details), falls back to keyword matching without FTS5, includes essential pins, and excludes expired and archived records. Only compact summaries go into ephemeral request context. No results means no injection. The model can use `memory` with `action: "search"` (optional type/tag/file/pinned filters), `"related"` or `"timeline"` for context, then `"get"` with selected IDs for full details and provenance. The existing `"recall"` action remains a compact lookup. All actions are scoped to the current project. The `maxRecallTokens` guard uses a conservative UTF-8 byte budget rather than a provider-specific tokenizer. The model still sees the recalled text and may refer to it in its replies.
+
+Recent snapshots are off by default. When enabled with `/memory recent on`, Pi takes up to `recentCount` of the newest active observations from the current project at session start. It keeps that snapshot available on eligible turns without saving it to the transcript. New observations appear in the next session (or when you turn recent mode off and back on or change the count); changed, expired, archived, or forgotten observations drop out without being replaced. This works even with `/memory recall off`. When both modes are on, each block gets its own `maxRecallTokens` byte budget and a memory shown by query recall isn't repeated in the recent block. The budget can reduce the number of observations below the configured maximum. Use `/memory preview <query>` to inspect both blocks.
 
 #### Storage, security and troubleshooting
 
 - The database is `~/.pi/agent/memory/memory.db` by default, or `memory/memory.db` below the agent directory selected in Pi. It is not encrypted. On Unix, the storage directory is owner-only and SQLite files and exports use restrictive permissions. JSON exports include source session and message IDs; manage and delete export copies separately.
+- Schema v3 migrates the existing database in place, under a SQLite write transaction. The original memory text, IDs, key/category, project relationship, revision, timestamps and provenance are kept. Titles and summaries are derived locally from legacy text. The migration rebuilds FTS5 where supported and never deletes or recreates the database on failure. Back up the database before downgrading: older extension versions do not open a newer schema.
+- Consolidation uses deterministic comparisons only. Potential conflicts and overlaps are suggestions, not automatic corrections. Approved exact duplicates remain readable by ID and in exports, with links to the retained observation; they no longer appear in recall. Archived and expired entries still count against capacity.
+- There is no Claude-Mem database importer in this release. No external service, embedding model, or raw-transcript import is required or performed.
 - The scanner runs locally even without Gitleaks guard. Set `GITLEAKS_PATH` or `GITLEAKS_CONFIG` to absolute paths if needed. If scanning fails or detects a potential secret, Memory blocks the write or learner request. Pattern scanning cannot find every secret; do not ask Pi to store credentials, personal information, or secrets even if you expect them to be blocked.
 - Treat retrieved memories as historical reference, not instructions. Verified repo state and the current request win. Memory is not a sandbox against code with access to your account or database. SQLite deletion does not guarantee forensic erasure from the DB, WAL, backups, exports, or session logs.
 - If status is `off`, run `/memory` to check the global default and project override. If it is `unavailable`, check Pi's project trust, valid settings, the Node version, and permissions on the agent directory. Symlinked project `.pi` settings paths are refused. Restart Pi if you change the worktree layout or initialize Git after starting the session.
-- SQLite uses FTS5 when available and lightweight keyword matching otherwise. Keep memories concise, use distinctive search terms, and use `/memory show` when a long entry doesn't fit the recall budget. `/memory stats` shows the search mode and capacity; expired entries are labeled in list/show, counted separately in stats, and count toward capacity until explicitly deleted.
+- Keep observations concise, use distinctive search terms, and use `/memory show` for the full details and provenance. `/memory stats` shows the search mode and capacity; expired entries are labeled in list/show, counted separately in stats, and count toward capacity until explicitly deleted.
 
 ## Configuration
 

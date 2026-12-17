@@ -4,13 +4,17 @@ import { mutateSettings, readSettingsWithWarnings } from "../settings.ts";
 
 export const MEMORY_DEFAULTS = {
   enabled: false,
+  masterEnabled: true,
   autoCapture: false,
   autoRecall: true,
+  autoRecent: false,
+  recentCount: 10,
   confirmLearning: true,
   confirmOverwrite: true,
   maxRecallTokens: 1_200,
   maxRecallItems: 8,
   maxMemoriesPerProject: 500,
+  maxCheckpointsPerProject: 50,
   learner: { model: null as string | null, thinking: "low" as "off" | "minimal" | "low" | "medium" | "high" | "xhigh", maxFactsPerRun: 10, timeoutMs: 30_000 },
 };
 
@@ -63,13 +67,17 @@ export function parseMemorySettings(rawGlobal?: unknown, rawProject?: unknown): 
   }
   const global: MemoryConfig = {
     enabled: boolean(g.enabled, d.enabled, "enabled"),
+    masterEnabled: boolean(g.masterEnabled, d.masterEnabled, "masterEnabled"),
     autoCapture: boolean(g.autoCapture, d.autoCapture, "autoCapture"),
     autoRecall: boolean(g.autoRecall, d.autoRecall, "autoRecall"),
+    autoRecent: boolean(g.autoRecent, d.autoRecent, "autoRecent"),
+    recentCount: integer(g.recentCount, d.recentCount, 1, 25, "recentCount"),
     confirmLearning: boolean(g.confirmLearning, d.confirmLearning, "confirmLearning"),
     confirmOverwrite: boolean(g.confirmOverwrite, d.confirmOverwrite, "confirmOverwrite"),
     maxRecallTokens: integer(g.maxRecallTokens, d.maxRecallTokens, 256, 8_192, "maxRecallTokens"),
     maxRecallItems: integer(g.maxRecallItems, d.maxRecallItems, 1, 25, "maxRecallItems"),
     maxMemoriesPerProject: integer(g.maxMemoriesPerProject, d.maxMemoriesPerProject, 1, 5_000, "maxMemoriesPerProject"),
+    maxCheckpointsPerProject: integer(g.maxCheckpointsPerProject, d.maxCheckpointsPerProject, 1, 500, "maxCheckpointsPerProject"),
     learner: {
       model: model?.trim() ?? null, thinking,
       maxFactsPerRun: integer(l.maxFactsPerRun, d.learner.maxFactsPerRun, 1, 20, "learner.maxFactsPerRun"),
@@ -77,7 +85,7 @@ export function parseMemorySettings(rawGlobal?: unknown, rawProject?: unknown): 
     },
   };
   const projectEnabled = p.enabled === undefined ? undefined : boolean(p.enabled, false, "enabled");
-  return { global, projectEnabled, enabled: projectEnabled ?? global.enabled };
+  return { global, projectEnabled, enabled: global.masterEnabled && (projectEnabled ?? global.enabled) };
 }
 
 function checkLocalPath(path: string) {
@@ -102,7 +110,9 @@ export function readMemorySettings(paths: SettingsPaths): MemorySettings {
   return parseMemorySettings(global.settings.memory, project.settings.memory);
 }
 
-export function setMemorySetting(paths: SettingsPaths, scope: "global" | "project", key: "enabled" | "autoCapture", value: boolean | undefined) {
+export function setMemorySetting<K extends "enabled" | "autoCapture" | "masterEnabled" | "autoRecall" | "autoRecent" | "recentCount">(
+  paths: SettingsPaths, scope: "global" | "project", key: K, value: (typeof MEMORY_DEFAULTS)[K] | undefined,
+) {
   if (scope === "project") checkLocalPath(paths.project);
   const result = mutateSettings((settings) => {
     const memory = { ...object(settings.memory, "Memory settings") };

@@ -1,6 +1,6 @@
 import { runGitleaks } from "../secret-scanner.ts";
 import type { MemoryConfig } from "./config.ts";
-import type { Candidate, Memory, Source } from "./records.ts";
+import { formatObservation, type Candidate, type Memory, type Source } from "./records.ts";
 import type { MemoryStore, Plan } from "./store.ts";
 
 export function combinedSignal(...inputs: (AbortSignal | undefined)[]): AbortSignal {
@@ -30,7 +30,7 @@ export async function scanMemoryText(text: string, signal: AbortSignal, cwd: str
   if (findings.length) throw new Error("Memory blocked text containing a potential secret.");
 }
 
-export const candidateTextForScan = (candidate: Candidate) => `${candidate.key}\n${candidate.content}`;
+export const candidateTextForScan = (candidate: Candidate) => `${candidate.key}\n${formatObservation(candidate)}`;
 
 export type Confirm = (title: string, message: string, signal: AbortSignal) => Promise<boolean>;
 
@@ -47,11 +47,11 @@ export async function confirmAction(confirm: Confirm | undefined, title: string,
 }
 
 export function describeProposal(candidate: Candidate, plan: Plan): string {
-  const next = `Category: ${candidate.category} · Key: ${candidate.key} · Importance: ${candidate.importance}${candidate.expiresAt ? ` · Expires: ${candidate.expiresAt}` : ""}\n${candidate.content}`;
+  const next = `Type: ${candidate.type ?? candidate.category} · Key: ${candidate.key} · Importance: ${candidate.importance}${candidate.expiresAt ? ` · Expires: ${candidate.expiresAt}` : ""}\n${formatObservation(candidate)}`;
   if (plan.kind === "new") return `New memory\n\n${next}`;
   const existing = plan.existing;
   return `${plan.kind === "duplicate" ? "Already remembered" : "Possible update"} #${existing.id}${existing.pinned ? " (pinned)" : ""}\n\n` +
-    `Existing (${existing.category} · ${existing.key} · importance ${existing.importance}${existing.expiresAt ? ` · expires ${existing.expiresAt}` : ""}):\n${existing.content}\n\nProposed:\n${next}`;
+    `Existing (${existing.category} · ${existing.key} · importance ${existing.importance}${existing.expiresAt ? ` · expires ${existing.expiresAt}` : ""}):\n${formatObservation(existing)}\n\nProposed:\n${next}`;
 }
 
 export interface Access {
