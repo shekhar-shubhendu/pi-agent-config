@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import type { Usage } from "@earendil-works/pi-ai";
 import type { ContextWithSystemEvent, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { hasRecallPart } from "./memory/retrieval.ts";
@@ -87,11 +88,19 @@ function measureInput(messages: ContextWithSystemEvent["messages"], systemPrompt
 
 const number = new Intl.NumberFormat("en-US");
 const n = (value: number) => number.format(value);
-function formatUsage(label: string, usage: TokenUsage) {
-  const input = usage.input + usage.cacheRead + usage.cacheWrite;
-  const cost = costOf(usage);
-  return `${label}: input ${n(input)} · output ${n(usage.output)} · total ${n(input + usage.output)} · ${cost ? `~$${cost.toFixed(4)}` : "cost unknown"}\n` +
-    `  ${n(usage.input)} other input · ${n(usage.cacheRead)} cache read · ${n(usage.cacheWrite)} cache write`;
+// Pad before applying the terminal theme so escape codes never affect alignment.
+function table(header: string[], rows: string[][], heading: (text: string) => string) {
+  const widths = header.map((label, i) => Math.max(label.length, ...rows.map(row => row[i].length)));
+  const line = (row: string[]) => row.map((cell, i) => i ? cell.padStart(widths[i]) : cell.padEnd(widths[i])).join("  ");
+  return [heading(line(header)), ...rows.map(line)];
+}
+
+function frame(lines: string[]) {
+  const lengths = lines.map(line => stripVTControlCharacters(line).length);
+  const width = Math.max(...lengths);
+  const edge = "─".repeat(width + 2);
+  const body = lines.map((line, i) => `│ ${line}${" ".repeat(width - lengths[i])} │`);
+  return [`╭${edge}╮`, ...body, `╰${edge}╯`].join("\n");
 }
 
 export function registerTokenReport(pi: ExtensionAPI): void {
@@ -137,27 +146,68 @@ export function registerTokenReport(pi: ExtensionAPI): void {
       const usage = entry?.type === "message" && entry.message.role === "assistant" ? entry.message.usage : undefined;
       const size = last && entry?.id === last.entryId ? last.sample : undefined;
       const context = ctx.getContextUsage();
-      const rows = [usage ? formatUsage("Last request (provider)", usage) : "No completed request with usage yet.",
-        formatUsage("Session (recorded)", session),
-        ...(advisor.cost !== undefined ? [formatUsage("Advisor (included)", advisor)] : []),
-        ...(learner.cost !== undefined ? [formatUsage("Memory learner (included)", learner)] : []),
-        ...(reviews.cost !== undefined ? [formatUsage("Reviewer (separate)", reviews)] : []),
-        "Session includes recorded messages, summaries and usage entries. Routing decision costs are unknown and excluded.",
-        `Current context: ${context?.tokens == null ? "unknown" : n(context.tokens)}${context?.contextWindow ? ` / ${n(context.contextWindow)}` : ""}`];
-      if (size === "failed") {
-        rows.push("Input breakdown unavailable: could not measure this request.");
-      } else if (size) {
-        rows.push("", "Last input breakdown (Pi estimates, ~1 token per 4 bytes):");
-        for (const bucket of buckets) {
-          const count = size.bytes[bucket];
-          rows.push(`${labels[bucket]}: ${n(count)} B (~${n(Math.ceil(count / 4))} tokens)`);
+      const theme = ctx.mode === "tui" ? ctx.ui.theme : undefined;
+      const heading = (text: string) => theme ? theme.bold(theme.fg("accent", text)) : text;
+      const used = context?.tokens;
+      const limit = context?.contextWindow;
+      const percent = used != null && limit ? ` · ${(100 * used / limit).toFixed(1)}% used` : "";
+      const contextSize = used == null ? "unknown" : n(used);
+      const capacity = limit ? ` / ${n(limit)} tokens` : used == null ? "" : " tokens";
+      const rows = [`${heading("Context")}  ${contextSize}${capacity}${percent}`, ""];
+
+      const counts: string[][] = [];
+      const cache: string[][] = [];
+      const addRow = (label: string, value: TokenUsage) => {
+        const input = value.input + value.cacheRead + value.cacheWrite;
+        const cost = costOf(value);
+        counts.push([label, n(input), n(value.output), n(input + value.output), cost ? `$${cost.toFixed(4)}` : "unknown"]);
+        if (value.cacheRead || value.cacheWrite) {
+          cache.push([label, n(value.input), n(value.cacheRead), n(value.cacheWrite)]);
         }
-        if (size.images) rows.push(`${n(size.images)} image attachment(s): image tokens not estimated.`);
-        rows.push("Provider formatting and tokenization differ; estimates need not add up to reported input.");
+      };
+      if (usage) addRow("Last request", usage);
+      else rows.push("No completed request with usage yet.");
+      addRow("Session", session);
+      if (advisor.cost !== undefined) addRow("Advisor (included)", advisor);
+      if (learner.cost !== undefined) addRow("Memory learner (included)", learner);
+      if (reviews.cost !== undefined) addRow("Reviewer (separate)", reviews);
+      rows.push(...table(["Token usage", "Input", "Output", "Total", "Est. cost"], counts, heading));
+      if (cache.length) rows.push("", ...table(["Input cache", "Uncached", "Read", "Write"], cache, heading));
+
+      if (size === "failed") {
+        rows.push("", "Input breakdown unavailable: could not measure this request.");
+      } else if (size) {
+        // MCP tools are a subset, not an additional source of input.
+        const ranked = buckets.filter(key => key !== "mcpTools" && size.bytes[key] > 0)
+          .sort((a, b) => size.bytes[b] - size.bytes[a]);
+        const breakdown: string[][] = [];
+        const addBucket = (key: Bucket) => {
+          const count = size.bytes[key];
+          breakdown.push([labels[key], n(Math.ceil(count / 4)), n(count)]);
+        };
+        for (const key of ranked) {
+          addBucket(key);
+          if (key === "tools" && size.bytes.mcpTools) addBucket("mcpTools");
+        }
+        if (breakdown.length) {
+          rows.push("", ...table(["Last input", "Est. tokens", "Bytes"], breakdown, heading), "",
+            "Estimates use 4 bytes per token. Provider counts may differ.");
+        }
+        if (size.images) rows.push(`${n(size.images)} image attachment${size.images === 1 ? "" : "s"} excluded from estimates.`);
       } else {
-        rows.push("Input breakdown unavailable: no saved measurement for this request.");
+        rows.push("", "Input breakdown unavailable: no saved measurement for this request.");
       }
-      ctx.ui.notify(rows.join("\n"), "info");
+      rows.push("Routing costs are unknown and excluded.");
+      const report = rows.join("\n");
+      if (ctx.mode !== "tui") return ctx.ui.notify(report, "info");
+      // Allow for Pi's two status margins, the border and inner padding.
+      const available = (process.stdout.columns ?? 80) - 6;
+      if (available > 0 && rows.some(row => stripVTControlCharacters(row).length > available)) {
+        const { wrapTextWithAnsi } = await import("@earendil-works/pi-tui");
+        ctx.ui.notify(frame(wrapTextWithAnsi(report, available)), "info");
+      } else {
+        ctx.ui.notify(frame(rows), "info");
+      }
     },
   });
 }

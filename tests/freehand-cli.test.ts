@@ -93,7 +93,7 @@ test('FreeHand keeps meters in place across tool turns, prompts and resume witho
       assert.equal(next.done, false, `Pi ended before ${type}`);
       const event = JSON.parse(next.value);
       if (event.type === type && (type !== 'extension_ui_request' ||
-          (event.method === 'notify' && event.message?.includes('Session (recorded):')))) return event;
+          (event.method === 'notify' && event.message?.includes('Token usage')))) return event;
     }
   }
   prompt('/tokens');
@@ -103,10 +103,10 @@ test('FreeHand keeps meters in place across tool turns, prompts and resume witho
   await until('agent_end');
   prompt('/tokens');
   const report = (await until('extension_ui_request')).message ?? '';
-  assert.match(report, /Last request \(provider\): input 2,000 · output 40 · total 2,040/);
-  assert.match(report, /Base system prompt: [1-9][0-9,]* B/);
-  assert.match(report, /Latest user text: 20 B/);
-  assert.match(report, /Tool definitions: [1-9][0-9,]* B/);
+  assert.match(report, /Last request +2,000 +40 +2,040/);
+  assert.match(report, /Base system prompt +[0-9,]+ +[1-9][0-9,]*/);
+  assert.match(report, /Latest user text +5 +20/);
+  assert.match(report, /Tool definitions +[0-9,]+ +[1-9][0-9,]*/);
   assert.equal(captured.length, 5);
   assert.ok(captured[4].every(message => !textOf(message).includes('/tokens')));
 });
