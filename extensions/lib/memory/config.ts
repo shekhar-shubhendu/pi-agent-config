@@ -2,17 +2,20 @@ import { lstatSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { mutateSettings, readSettingsWithWarnings } from "../settings.ts";
 
+export const MAX_RECALL_ITEMS = 25;
 export const MEMORY_DEFAULTS = {
   enabled: false,
   masterEnabled: true,
   autoCapture: false,
   autoRecall: true,
+  semanticRecall: false,
   autoRecent: false,
   recentCount: 10,
   confirmLearning: true,
   confirmOverwrite: true,
   maxRecallTokens: 1_200,
   maxRecallItems: 8,
+  maxSemanticRecallItems: 2,
   maxMemoriesPerProject: 500,
   maxCheckpointsPerProject: 50,
   learner: { model: null as string | null, thinking: "low" as "off" | "minimal" | "low" | "medium" | "high" | "xhigh", maxFactsPerRun: 10, timeoutMs: 30_000 },
@@ -70,12 +73,14 @@ export function parseMemorySettings(rawGlobal?: unknown, rawProject?: unknown): 
     masterEnabled: boolean(g.masterEnabled, d.masterEnabled, "masterEnabled"),
     autoCapture: boolean(g.autoCapture, d.autoCapture, "autoCapture"),
     autoRecall: boolean(g.autoRecall, d.autoRecall, "autoRecall"),
+    semanticRecall: boolean(g.semanticRecall, d.semanticRecall, "semanticRecall"),
     autoRecent: boolean(g.autoRecent, d.autoRecent, "autoRecent"),
     recentCount: integer(g.recentCount, d.recentCount, 1, 25, "recentCount"),
     confirmLearning: boolean(g.confirmLearning, d.confirmLearning, "confirmLearning"),
     confirmOverwrite: boolean(g.confirmOverwrite, d.confirmOverwrite, "confirmOverwrite"),
     maxRecallTokens: integer(g.maxRecallTokens, d.maxRecallTokens, 256, 8_192, "maxRecallTokens"),
-    maxRecallItems: integer(g.maxRecallItems, d.maxRecallItems, 1, 25, "maxRecallItems"),
+    maxRecallItems: integer(g.maxRecallItems, d.maxRecallItems, 1, MAX_RECALL_ITEMS, "maxRecallItems"),
+    maxSemanticRecallItems: integer(g.maxSemanticRecallItems, d.maxSemanticRecallItems, 1, MAX_RECALL_ITEMS, "maxSemanticRecallItems"),
     maxMemoriesPerProject: integer(g.maxMemoriesPerProject, d.maxMemoriesPerProject, 1, 5_000, "maxMemoriesPerProject"),
     maxCheckpointsPerProject: integer(g.maxCheckpointsPerProject, d.maxCheckpointsPerProject, 1, 500, "maxCheckpointsPerProject"),
     learner: {

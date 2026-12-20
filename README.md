@@ -102,6 +102,7 @@ Review these destinations before enabling automation. Provider and web server re
 | Advisor (opt-in) | Advisor model gets request, tool digest and assistant output on eligible turns | Notes and usage in parent session |
 | Image URL in submitted input | Image host receives a request including path and query; resulting image goes to the chat model | Editor placeholders in memory; submitted images in chat |
 | Memory saves, searches and recall | Local SQLite; recalled content can enter chat context | Observations and checkpoints persist until deleted; exports are separate |
+| Semantic recall (opt-in) | Local Granite process receives saved titles and summaries, and preview or automatic recall queries. Model setup downloads artifacts separately. | Embeddings persist in the local Memory database. |
 | Memory learning, checkpoint drafting or bootstrap | Learner model gets scanned session excerpts or Git index excerpts (deep mode also sends eligible paths) | Approved results in SQLite; automatic capture can save new facts when enabled |
 
 ## Extensions
@@ -331,12 +332,14 @@ Global `settings.json` in Pi's agent directory (defaults shown):
     "masterEnabled": true,
     "autoCapture": false,
     "autoRecall": true,
+    "semanticRecall": false,
     "autoRecent": false,
     "recentCount": 10,
     "confirmLearning": true,
     "confirmOverwrite": true,
     "maxRecallTokens": 1200,
     "maxRecallItems": 8,
+    "maxSemanticRecallItems": 2,
     "maxMemoriesPerProject": 500,
     "maxCheckpointsPerProject": 50,
     "learner": {
@@ -375,6 +378,8 @@ Disabling Memory stops recall and learning. It does not erase existing data or s
 | --- | --- |
 | `autoCapture` (off) | Saves new facts only, at most once every two minutes per process. Skips nested, extension, RPC and print runs. No background daemon or shutdown capture. |
 | `autoRecall` (on) | Uses weighted FTS5 or keyword fallback. Prioritizes titles, tags and essential pins. Excludes archived and expired observations. |
+| `semanticRecall` (off, global only) | Adds Granite similarity matches to automatic query recall and `/memory preview`. Keyword matches take priority, and recall falls back to keywords if the helper is unavailable or busy. |
+| `maxSemanticRecallItems` (2, global only) | Maximum Granite-only results per query (1–25). The overall `maxRecallItems` and `maxRecallTokens` limits still apply. |
 | `autoRecent` (off) | Takes a session snapshot of up to `recentCount` active observations. Works independently of query recall. |
 
 Recall injects compact summaries only when matches exist. The model sees these references and may repeat them. They are not instructions or a substitute for checking the working tree.
@@ -382,6 +387,14 @@ Recall injects compact summaries only when matches exist. The model sees these r
 - Use `/memory preview <query>` to inspect both blocks. Each has a separate `maxRecallTokens` budget estimated from UTF-8 bytes. Duplicates appear only once.
 - New observations join the recent snapshot next session. Toggle recent mode or change the count to refresh it. Changed, expired, archived or forgotten items drop out without replacement.
 - The `memory` tool supports `search` with type, tag, file and pinned filters. Use `related` or `timeline` for context, `get` for details and provenance, and `recall` for compact lookups.
+
+#### Optional local semantic recall (macOS)
+
+1. With [Bun](https://bun.sh/) available, run `node bin/setup-memory-granite.mjs` from this checkout. If Pi uses a custom `--agent-dir`, pass that directory as the script's argument. Setup downloads pinned Granite model weights and the local runtime; Memory does not install or download anything on its own.
+2. Add `"semanticRecall": true` under `memory` in the **global** Pi `settings.json`, then restart Pi. Memory and `autoRecall` must also be enabled in the trusted project. Project settings cannot enable semantic recall.
+3. Try `/memory preview <query>` to see which matches came from Granite. Indexing starts in the background. Until the helper and vectors are ready, preview and automatic recall use keyword results. Direct `/memory search`, `/memory recall`, and the memory tool's lookups are unchanged.
+
+Granite runs locally and can surface unrelated observations; exact keyword matches keep their existing priority. Turn `semanticRecall` off to stop new semantic lookups. The setting does not delete cached vectors or the installed model. Setup prints the active `granite-*` runtime directory. If you rerun setup, you can remove older `granite-*` directories under the agent’s `memory` directory after closing all Pi sessions; keep the active directory.
 
 #### Storage, security and troubleshooting
 
@@ -397,7 +410,7 @@ Recall injects compact summaries only when matches exist. The model sees these r
 - **Status `off`:** Check `/memory` for effective settings.
 - **Status `unavailable`:** Check project trust, settings, Node version and directory permissions. Symlinked project settings paths are refused. Restart Pi after changing worktrees or initializing Git.
 
-No embedding service, raw transcript import or Claude-Mem database importer is used.
+No external embedding service, raw transcript import or Claude-Mem database importer is used.
 
 ## Configuration
 

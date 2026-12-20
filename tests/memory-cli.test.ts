@@ -3,6 +3,12 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
+import { MemoryStore } from "../extensions/lib/memory/store.ts";
+import { resolveProject } from "../extensions/lib/memory/project.ts";
+import { validateCandidate } from "../extensions/lib/memory/records.ts";
+import { fakeHelper } from "./fixtures/memory-embedding-helper.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -408,4 +414,76 @@ test("Pi recent snapshots are session-stable, independently budgeted, and epheme
   for (const file of (await readdir(f.sessions)).filter(file => file.endsWith(".jsonl"))) {
     assert.doesNotMatch(await readFile(join(f.sessions, file), "utf8"), /<project_memory(?:_recent)?>/);
   }
+});
+
+
+test("semantic recall is opt-in in preview and actual prompts with keyword fallback", { timeout: 15_000 }, async t => {
+  const f = await fixture(t);
+  const dir = join(f.agentDir, "memory");
+  const settings = join(f.agentDir, "settings.json");
+  await mkdir(dir, { mode: 0o700 });
+  const database = join(dir, "memory.db");
+  const store = new MemoryStore(database, resolveProject(f.project));
+  const add = (key: string, title: string) => {
+    const candidate = validateCandidate({ key, title, summary: title });
+    return store.save(candidate, { type: "manual", session: "test" }, 500, store.plan(candidate)).memory.id;
+  };
+  const target = add("docs.changelog", "Do not maintain CHANGELOG.md");
+  const second = add("docs.changelog-format", "Keep CHANGELOG in compact Markdown");
+  const exact = add("build.gradle", "Run ./gradlew check");
+  store.close();
+  const set = (semanticRecall: boolean, maxSemanticRecallItems = 2) => writeFile(settings, JSON.stringify({ memory: { enabled: true, semanticRecall, maxSemanticRecallItems } }));
+  await set(true);
+  fakeHelper(join(dir, "embedding-helper"));
+  const pi = spawn("pi", [...f.args, ...f.extensionArgs(["memory", "litellm"]), "--approve", "--no-session", "--mode", "rpc"], { cwd: f.project, env: f.env });
+  const lines = createInterface({ input: pi.stdout });
+  t.after(() => { pi.stdin.end(); pi.kill(); lines.close(); });
+  let errors = "";
+  pi.stderr.setEncoding("utf8").on("data", chunk => { errors += chunk; });
+  const iterator = lines[Symbol.asyncIterator]();
+  const ask = async (id: string, message: string, command = false) => {
+    pi.stdin.write(JSON.stringify({ id, type: "prompt", message }) + "\n");
+    const seen: string[] = [];
+    for (;;) {
+      const line = await iterator.next();
+      if (line.done) throw new Error(`Pi exited: ${errors}`);
+      let event;
+      try { event = JSON.parse(line.value); } catch { continue; }
+      if (event.type === "extension_ui_request") seen.push(String(event.message ?? ""));
+      if (event.type === "response" && event.id === id && !event.success) throw new Error(event.error);
+      if (command ? (event.type === "response" && event.id === id) : event.type === "agent_end") return seen.join("\n");
+    }
+  };
+  const reader = new DatabaseSync(database, { readOnly: true });
+  try {
+    const deadline = performance.now() + 5_000;
+    for (;;) {
+      const exists = reader.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'memory_vectors'").get();
+      if (exists && reader.prepare("SELECT count(*) AS count FROM memory_vectors WHERE memory_id IN (?, ?)").get(target, second)?.count === 2) break;
+      assert(performance.now() < deadline, `semantic cache did not warm: ${errors}`);
+      await delay(25);
+    }
+  } finally { reader.close(); }
+  const preview = await ask("preview", "/memory preview release messaging", true);
+  assert.match(preview, new RegExp(`#${target}: semantic`));
+  await ask("hybrid", "release messaging");
+  const received = () => content(f.requests.at(-1)?.messages.findLast(message => message.role === "user"));
+  assert.match(received(), new RegExp(`id="${target}"`));
+  assert.match(received(), new RegExp(`id="${second}"`));
+  await set(true, 1);
+  const capped = await ask("capped-preview", "/memory preview release messaging", true);
+  assert.match(capped, new RegExp(`#${target}: semantic`));
+  assert.doesNotMatch(capped, new RegExp(`#${second}: semantic`));
+  await ask("capped-prompt", "release messaging");
+  assert.match(received(), new RegExp(`id="${target}"`));
+  assert.doesNotMatch(received(), new RegExp(`id="${second}"`));
+  const long = `./gradlew check ${"🚀".repeat(550)}`;
+  await ask("long-on", long);
+  const fallback = received();
+  assert.match(fallback, new RegExp(`id="${exact}"`));
+  await set(false);
+  await ask("long-off", long);
+  assert.equal(received(), fallback);
+  await ask("off", "release messaging");
+  assert.doesNotMatch(received(), /<project_memory>/);
 });

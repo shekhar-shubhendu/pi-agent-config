@@ -319,7 +319,9 @@ export async function saveLearned(access: Access, entries: ReviewItem[], source:
   const current = access.enabled();
   if (current.store !== store) throw new Error("Project changed since review; retry learning.");
   if (automatic && !current.config.autoCapture) return 0;
-  return selected.length || progress ? store.saveBatch(selected, source, current.config.maxMemoriesPerProject, progress) : 0;
+  const count = selected.length || progress ? store.saveBatch(selected, source, current.config.maxMemoriesPerProject, progress) : 0;
+  if (count > 0) access.observationWritten?.();
+  return count;
 }
 
 export async function learnFromSession(ctx: ExtensionContext, access: Access, prompt: string, arg: string, tell: (text: string) => void) {

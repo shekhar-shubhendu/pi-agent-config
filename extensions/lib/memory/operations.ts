@@ -61,6 +61,7 @@ export interface Access {
   admin(): MemoryStore;
   confirm?: Confirm;
   appendUsage?: ExtensionAPI["appendUsage"];
+  observationWritten?(): void;
   scan(text: string, signal: AbortSignal): Promise<void>;
   signal: AbortSignal;
 }
@@ -88,6 +89,7 @@ export async function writeMemory(access: Access, options: WriteOptions): Promis
     throw new Error("Overwrite settings changed; retry with confirmation.");
   }
   const result = store.save(candidate, source, current.config.maxMemoriesPerProject, plan, id);
+  if (!result.duplicate) access.observationWritten?.();
   return { state: result.duplicate ? "duplicate" : "saved", memory: result.memory };
 }
 

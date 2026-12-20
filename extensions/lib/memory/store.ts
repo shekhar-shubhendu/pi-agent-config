@@ -234,6 +234,60 @@ export class MemoryStore {
       .all(this.project.id, ...(pinnedActive ? [now()] : []), limit).map(row => decode(row)!);
   }
 
+  private vectorTable() {
+    return !!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'memory_vectors'").get();
+  }
+  missingVectors(model: string, dimensions: number, limit: number, before?: { createdAt: string; id: number }) {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'memories_vector_backfill'").get()) transaction(this.db, () => this.db.exec(`
+      CREATE TABLE IF NOT EXISTS memory_vectors (
+        memory_id INTEGER PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+        model TEXT NOT NULL,
+        vector BLOB NOT NULL CHECK (length(vector) BETWEEN 4 AND 16384 AND length(vector) % 4 = 0)
+      ) STRICT;
+      CREATE TRIGGER IF NOT EXISTS memory_vector_text_update
+      AFTER UPDATE OF title, summary ON memories
+      WHEN old.title IS NOT new.title OR old.summary IS NOT new.summary
+      BEGIN DELETE FROM memory_vectors WHERE memory_id = old.id; END;
+      CREATE INDEX IF NOT EXISTS memories_vector_backfill
+      ON memories(project_id, created_at DESC, id DESC) WHERE archived_into IS NULL;
+    `));
+    return this.db.prepare(`SELECT ${COMPACT}, m.created_at AS createdAt FROM memories m
+      LEFT JOIN memory_vectors v ON v.memory_id = m.id AND v.model = ? AND length(v.vector) = ?
+      WHERE m.project_id = ? AND ${ACTIVE} AND v.memory_id IS NULL
+        ${before ? "AND (m.created_at, m.id) < (?, ?)" : ""}
+      ORDER BY m.created_at DESC, m.id DESC LIMIT ?`)
+      .all(model, dimensions * 4, this.project.id, now(), ...(before ? [before.createdAt, before.id] : []), limit) as unknown as (IndexMemory & { createdAt: string })[];
+  }
+  saveVector(model: string, row: Pick<IndexMemory, "id" | "title" | "summary">, vector: Uint8Array) {
+    return this.db.prepare(`INSERT INTO memory_vectors(memory_id, model, vector)
+      SELECT m.id, ?, ? FROM memories m WHERE m.id = ? AND m.project_id = ? AND ${ACTIVE}
+        AND m.title = ? AND m.summary = ?
+      ON CONFLICT(memory_id) DO UPDATE SET model = excluded.model, vector = excluded.vector`)
+      .run(model, vector, row.id, this.project.id, now(), row.title, row.summary).changes === 1;
+  }
+  removeVector(model: string, id: number, bytes: Uint8Array) {
+    this.db.prepare(`DELETE FROM memory_vectors WHERE memory_id = ? AND model = ? AND vector = ?
+      AND EXISTS (SELECT 1 FROM memories m WHERE m.id = memory_id AND m.project_id = ? AND ${ACTIVE})`)
+      .run(id, model, bytes, this.project.id, now());
+  }
+  private vectorRead<T>(read: () => T[]): T[] {
+    this.db.exec("PRAGMA busy_timeout = 0");
+    try { return this.vectorTable() ? read() : []; }
+    finally { this.db.exec("PRAGMA busy_timeout = 150"); }
+  }
+  cachedVectors(model: string, afterId: number, limit: number) {
+    return this.vectorRead(() => this.db.prepare(`SELECT ${COMPACT}, m.revision, v.vector
+      FROM memories m JOIN memory_vectors v ON v.memory_id = m.id AND v.model = ?
+      WHERE m.project_id = ? AND ${ACTIVE} AND m.id > ? ORDER BY m.id LIMIT ?`)
+      .all(model, this.project.id, now(), afterId, limit) as unknown as (IndexMemory & { revision: number; vector: Uint8Array })[]);
+  }
+  currentVectorRows(model: string, ids: readonly number[]) {
+    if (!ids.length) return [];
+    return this.vectorRead(() => this.db.prepare(`SELECT ${COMPACT}, m.revision
+      FROM memories m JOIN memory_vectors v ON v.memory_id = m.id AND v.model = ?
+      WHERE m.project_id = ? AND ${ACTIVE} AND m.id IN (${ids.map(() => "?").join(", ")})`)
+      .all(model, this.project.id, now(), ...ids) as unknown as (IndexMemory & { revision: number })[]);
+  }
   recentSnapshot(limit: number): SnapshotEntry[] {
     return this.db.prepare(`SELECT m.id, m.revision FROM memories m WHERE m.project_id = ? AND ${ACTIVE}
       ORDER BY m.created_at DESC, m.id DESC LIMIT ?`).all(this.project.id, now(), limit) as unknown as SnapshotEntry[];

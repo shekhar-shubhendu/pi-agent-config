@@ -14,6 +14,7 @@ import { resolveProject } from "./lib/memory/project.ts";
 import { RecentSnapshot } from "./lib/memory/recent.ts";
 import { CATEGORIES, OBSERVATION_TYPES, cleanText, MAX_CONTENT_BYTES, memoryId, projectFiles, validateCandidate, type Source } from "./lib/memory/records.ts";
 import { checkpointReference, fullObservation, hasRecallPart, indexLine, recallSelection, recentSelection, serializeRecall } from "./lib/memory/retrieval.ts";
+import { SemanticRecall, type SemanticResult } from "./lib/memory/semantic.ts";
 import { MemoryStore, type SearchFilters } from "./lib/memory/store.ts";
 
 const LEARNER_PROMPT = new URL("./memory.md", import.meta.url);
@@ -90,9 +91,11 @@ function errorText(error: unknown): string {
 
 function openSession(ctx: ExtensionContext, agentDir: string) {
   const project = resolveProject(ctx.cwd);
+  const controller = new AbortController();
   return {
     project, sessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd,
-    paths: memorySettingsPaths(agentDir, project.root), controller: new AbortController(),
+    paths: memorySettingsPaths(agentDir, project.root), controller,
+    semantic: new SemanticRecall(join(agentDir, "memory", "embedding-helper"), controller.signal),
     store: undefined as MemoryStore | undefined, recent: new RecentSnapshot(),
   };
 }
@@ -109,13 +112,14 @@ export default function (pi: ExtensionAPI) {
   let arrival: { text: string; at: number; source: "interactive" | "rpc" } | undefined;
   let queuedResume: number | undefined;
   let run: { user: boolean; genuine: boolean; autoFrom?: string | null; resumeId?: number;
+    semantic?: { timestamp: number; query: string; result: Promise<SemanticResult> };
     recall?: { timestamp: number; query: string; settings: string; text?: string; ids: Set<number> } } | undefined;
   let lastAuto = 0;
   let learning = false;
 
   function clearRecall() {
     queuedResume = undefined;
-    if (run) { run.recall = undefined; run.resumeId = undefined; }
+    if (run) { run.recall = undefined; run.resumeId = undefined; run.semantic = undefined; }
   }
 
   function endSession() {
@@ -142,6 +146,19 @@ export default function (pi: ExtensionAPI) {
     return state.store ??= new MemoryStore(dbPath, state.project);
   }
 
+  function semanticEligible(state: ReturnType<typeof openSession>, ctx: ExtensionContext) {
+    try {
+      if (state.controller.signal.aborted || current(ctx) !== state) return false;
+      const { enabled, global } = readMemorySettings(state.paths);
+      return enabled && global.autoRecall && global.semanticRecall;
+    } catch { return false; }
+  }
+  function indexSemantic(state: ReturnType<typeof openSession>, ctx: ExtensionContext, retryOnly = false) {
+    try {
+      if (!semanticEligible(state, ctx)) state.semantic.stop();
+      else if (!retryOnly || state.semantic.needsIndexRetry()) void state.semantic.index(storeFor(state), () => semanticEligible(state, ctx));
+    } catch { /* Optional indexing cannot fail a Memory operation. */ }
+  }
   function accessFor(ctx: ExtensionContext, signal?: AbortSignal): Access {
     const original = current(ctx);
     const operationSignal = combinedSignal(signal, ctx.signal, original.controller.signal);
@@ -159,6 +176,7 @@ export default function (pi: ExtensionAPI) {
         return { store: admin(), config: settings.global };
       },
       admin,
+      observationWritten: () => indexSemantic(original, ctx),
       appendUsage: record => { active(); pi.appendUsage(record); },
       confirm: ctx.hasUI ? (title, text, signal) => ctx.ui.confirm(title, text, { signal, timeout: 60_000 }) : undefined,
       scan: (text, signal) => scanMemoryText(text, signal, memoryDir),
@@ -177,6 +195,7 @@ export default function (pi: ExtensionAPI) {
     try {
       const state = current(ctx);
       const settings = readMemorySettings(state.paths);
+      if (!settings.enabled || !settings.global.autoRecall || !settings.global.semanticRecall) state.semantic.stop();
       if (!settings.enabled || !settings.global.autoRecent) state.recent.clear();
       else {
         try { state.recent.prepare(() => storeFor(state), settings.global.recentCount); }
@@ -193,7 +212,10 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", (_event, ctx) => {
     try {
       endSession();
-      if (ctx.isProjectTrusted?.()) session = openSession(ctx, agentDir);
+      if (ctx.isProjectTrusted?.()) {
+        session = openSession(ctx, agentDir);
+        indexSemantic(session, ctx);
+      }
     } catch { /* Degrade to unavailable. */ }
     status(ctx);
   });
@@ -232,15 +254,17 @@ export default function (pi: ExtensionAPI) {
     status(ctx);
   });
 
-  pi.on("context", (event, ctx) => {
-    if (!run?.user) return;
+  pi.on("context", async (event, ctx) => {
+    const activeRun = run;
+    if (!activeRun?.user) return;
     try {
       const state = current(ctx);
       const settings = readMemorySettings(state.paths);
       if (!settings.enabled) { state.recent.clear(); clearRecall(); return; }
-      const config = settings.global;
+      let config = settings.global;
       if (!config.autoRecent) state.recent.clear();
-      if (!config.autoRecall && !config.autoRecent && run.resumeId === undefined) { run.recall = undefined; return; }
+      if (!config.autoRecall || !config.semanticRecall) state.semantic.stop();
+      if (!config.autoRecall && !config.autoRecent && activeRun.resumeId === undefined) { activeRun.recall = undefined; return; }
       const i = event.messages.findLastIndex(message => message.role === "user");
       const user = event.messages[i];
       if (!user || user.role !== "user") return;
@@ -248,17 +272,32 @@ export default function (pi: ExtensionAPI) {
       if (parts.some(part => part.type === "text" && hasRecallPart(part.text))) return;
       const query = parts.flatMap(part => part.type === "text" ? [part.text] : []).join(" ");
       if (!query.trim()) return;
-      const key = `${config.autoRecall}:${config.maxRecallItems}:${config.maxRecallTokens}`;
-      if (run.recall && (run.recall.timestamp !== user.timestamp || run.recall.query !== query)) return;
-      if (!run.recall || run.recall.settings !== key) {
-        const saved = run.resumeId === undefined ? undefined : storeFor(state).getCheckpoint(run.resumeId);
+      const key = () => `${config.autoRecall}:${config.semanticRecall}:${config.maxRecallItems}:${config.maxRecallTokens}:${config.maxSemanticRecallItems}`;
+      if (activeRun.recall && (activeRun.recall.timestamp !== user.timestamp || activeRun.recall.query !== query)) return;
+      if (!activeRun.recall || activeRun.recall.settings !== key()) {
+        let semantic: SemanticResult | undefined;
+        if (config.autoRecall && config.semanticRecall) {
+          if (activeRun.semantic && (activeRun.semantic.timestamp !== user.timestamp || activeRun.semantic.query !== query)) return;
+          const store = storeFor(state);
+          const signal = combinedSignal(ctx.signal, state.controller.signal);
+          const eligible = () => run === activeRun && semanticEligible(state, ctx);
+          activeRun.semantic ??= { timestamp: user.timestamp, query, result: state.semantic.lookup(store, query, signal, eligible) };
+          semantic = await activeRun.semantic.result;
+          if (signal.aborted || run !== activeRun || current(ctx) !== state) return;
+          const latest = readMemorySettings(state.paths);
+          if (!latest.enabled) { state.semantic.stop(); state.recent.clear(); clearRecall(); return; }
+          config = latest.global;
+          if (!config.autoRecall || !config.semanticRecall) { state.semantic.stop(); semantic = undefined; }
+          else semantic = state.semantic.revalidate(store, semantic);
+        }
+        const saved = activeRun.resumeId === undefined ? undefined : storeFor(state).getCheckpoint(activeRun.resumeId);
         const checkpoint = saved && checkpointContext(saved);
-        const ranked = config.autoRecall ? recallSelection(storeFor(state), query, config, checkpoint) : undefined;
+        const ranked = config.autoRecall ? recallSelection(storeFor(state), query, config, checkpoint, semantic?.hits) : undefined;
         const text = ranked?.text ?? (checkpoint && checkpointReference(checkpoint, config.maxRecallTokens));
-        run.recall = { timestamp: user.timestamp, query, settings: key, text, ids: new Set(ranked?.selected.map(row => row.id)) };
+        activeRun.recall = { timestamp: user.timestamp, query, settings: key(), text, ids: new Set(ranked?.selected.map(row => row.id)) };
       }
-      const recent = recentFor(state, config, run.recall.ids);
-      const references = [run.recall.text, recent?.text].flatMap(text => text ? [{ type: "text" as const, text }] : []);
+      const recent = recentFor(state, config, activeRun.recall.ids);
+      const references = [activeRun.recall.text, recent?.text].flatMap(text => text ? [{ type: "text" as const, text }] : []);
       if (!references.length) return;
       const messages = [...event.messages];
       messages[i] = { ...user, content: [...references, ...parts] };
@@ -269,6 +308,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_settled", async (event, ctx) => {
     const start = run?.autoFrom;
     run = undefined;
+    if (session) indexSemantic(session, ctx, true);
     // Opt-in capture is opportunistic, never queued or retried in the background.
     if (start === undefined || event.aborted || learning || Date.now() - lastAuto < AUTO_INTERVAL_MS) return;
     learning = true;
@@ -314,6 +354,15 @@ export default function (pi: ExtensionAPI) {
           settings: () => readMemorySettings(current(ctx).paths), refreshStatus: () => status(ctx),
           queueResume: id => { if (id !== undefined) access.enabled(); queuedResume = id; }, pendingResume: () => queuedResume,
           recent: (config, excluded) => recentFor(original, config, excluded),
+          async semantic(query) {
+            const { store } = access.enabled();
+            const eligible = () => semanticEligible(original, ctx);
+            const result = await original.semantic.lookup(store, query, access.signal, eligible);
+            if (!eligible() || access.signal.aborted) return { status: "fallback", hits: [] };
+            const fresh = original.semantic.revalidate(store, result);
+            indexSemantic(original, ctx, true);
+            return fresh;
+          },
           async learn(mode, topic) {
             if (learning) throw new Error("Memory learning is already running.");
             learning = true;
