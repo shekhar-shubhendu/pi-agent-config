@@ -107,78 +107,25 @@ export function updateSettingsPackages(
     return false;
   });
 
-  const allPaths = available.map((e) => e.path);
-
-  if (mode === "remove") {
-    if (existingIdx === -1) {
-      return {
-        settings: { ...settings, packages },
-        extensions: [],
-        removedPackage: false,
-        changed: false,
-      };
-    }
-
-    const existing = packages[existingIdx];
-    const currentExtensions =
-      typeof existing === "string" || !Array.isArray(existing.extensions)
-        ? allPaths
-        : existing.extensions;
-    const toRemove = new Set(extensions);
-    const remaining = currentExtensions.filter((ext) => !toRemove.has(ext));
-
-    if (remaining.length === 0) {
-      packages.splice(existingIdx, 1);
-      return {
-        settings: { ...settings, packages },
-        extensions: [],
-        removedPackage: true,
-        changed: true,
-      };
-    }
-
-    const nextEntry =
-      typeof existing === "string"
-        ? { source: existing, extensions: remaining }
-        : { ...existing, extensions: remaining };
-    packages[existingIdx] = nextEntry;
-    return {
-      settings: { ...settings, packages },
-      extensions: remaining,
-      removedPackage: false,
-      changed: true,
-    };
-  }
-
-  if (existingIdx === -1) {
-    const nextEntry = { source, extensions: [...extensions] };
-    packages.push(nextEntry);
-    return {
-      settings: { ...settings, packages },
-      extensions: [...extensions],
-      removedPackage: false,
-      changed: true,
-    };
-  }
-
   const existing = packages[existingIdx];
-  let nextExtensions;
-  if (mode === "only" || typeof existing === "string" || !Array.isArray(existing.extensions)) {
-    nextExtensions = [...extensions];
-  } else {
-    nextExtensions = dedupePreserveOrder([...existing.extensions, ...extensions]);
+  const full = existing !== undefined && !Array.isArray(existing.extensions);
+  const current = full ? available.map(e => e.path) : existing?.extensions ?? [];
+  const next = mode === "remove"
+    ? current.filter(ext => !extensions.includes(ext))
+    : mode === "only" ? extensions : dedupePreserveOrder([...current, ...extensions]);
+  const changed = (full && mode === "only") || next.length !== current.length ||
+    next.some((ext, i) => ext !== current[i]);
+  if (changed) {
+    if (!next.length) packages.splice(existingIdx, 1);
+    else if (!existing) packages.push({ source, extensions: next });
+    else packages[existingIdx] = typeof existing === "string"
+      ? { source: existing, extensions: next }
+      : { ...existing, extensions: next };
   }
-
-  const nextEntry =
-    typeof existing === "string"
-      ? { source: existing, extensions: nextExtensions }
-      : { ...existing, extensions: nextExtensions };
-
-  packages[existingIdx] = nextEntry;
   return {
-    settings: { ...settings, packages },
-    extensions: nextExtensions,
-    removedPackage: false,
-    changed: true,
+    settings: { ...settings, packages }, extensions: next, changed,
+    removedPackage: changed && !next.length,
+    before: full ? "all" : current.join(", ") || "none",
+    after: full && !changed ? "all" : next.join(", ") || "none",
   };
 }

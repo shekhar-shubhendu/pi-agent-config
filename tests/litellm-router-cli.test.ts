@@ -15,16 +15,20 @@ test('Pi registers auto, dispatches the full chat to the choice, and bypasses de
   const dir = await mkdtemp(join(tmpdir(),'pi-router-'));
   t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:50}).catch(()=>{}));
   const requests = [];
+  let assisted = false;
   const server = createServer(async (req,res) => {
     if (req.method !== 'POST') { res.writeHead(404); return res.end(); }
     let raw=''; for await (const chunk of req) raw+=chunk;
     const body = JSON.parse(raw); requests.push([req.url,body]);
     if (req.url === '/v1/decisions') {
       res.setHeader('Content-Type','application/json');
-      return res.end(JSON.stringify({answers:[{name:'route',type:'choice',choice:'a'}]}));
+      return res.end(JSON.stringify({answers:[{name:'route',type:'choice',choice: assisted && body.input !== 'inspect context' ? 'b' : 'a'}]}));
     }
     res.setHeader('Content-Type','text/event-stream');
-    const sse = {id:'id',object:'chat.completion.chunk',created:1,model:body.model,choices:[{index:0,delta:{role:'assistant',content:'ok'},finish_reason:'stop'}]};
+    const tool = assisted && body.tools?.length && !body.messages.some(m => m.role === 'tool');
+    const sse = {id:'id',object:'chat.completion.chunk',created:1,model:body.model,choices:[tool ? {
+      index:0, delta:{role:'assistant',tool_calls:[{index:0,id:'ctx',type:'function',function:{name:'context',arguments:'{"action":"list"}'}}]},finish_reason:'tool_calls',
+    } : {index:0,delta:{role:'assistant',content:'ok'},finish_reason:'stop'}]};
     res.end(`data: ${JSON.stringify(sse)}\n\ndata: [DONE]\n\n`);
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -35,7 +39,7 @@ test('Pi registers auto, dispatches the full chat to the choice, and bypasses de
   const save=(file,data)=>writeFile(join(dir,file),JSON.stringify(data));
   await save('litellm.json',config); await save('litellm-models.json',{baseUrl,provider,models});
   const extension=fileURLToPath(new URL('../extensions/litellm.ts',import.meta.url));
-  const run=(...args)=>{ const result=promisify(execFile)('pi',['--agent-dir',dir,'-ne','-e',extension,'-ns','-nt','--no-session',...args],{cwd:dir,env:{...process.env,MOCK_ROUTER_KEY:'test-key'},timeout:20000}); result.child.stdin.end(); return result; };
+  const run=(...args)=>{ const result=promisify(execFile)('pi',['--agent-dir',dir,'-ne','-e',extension,'-ns',...(assisted ? [] : ['-nt']),'--no-session',...args],{cwd:dir,env:{...process.env,MOCK_ROUTER_KEY:'test-key'},timeout:20000}); result.child.stdin.end(); return result; };
   assert.match((await run('--list-models',provider)).stdout,/\bauto\b/);
   for (const id of ['auto','b']) assert.match((await run('--model',`${provider}/${id}`,'-p','test request')).stdout,/ok/);
   assert.deepEqual(requests.map(([path,body])=>[path,body.model]),[['/v1/decisions','decision-model'],['/v1/chat/completions','a'],['/v1/chat/completions','b']]);
@@ -67,6 +71,14 @@ test('Pi registers auto, dispatches the full chat to the choice, and bypasses de
   await until(e=>e.type==='agent_end');
   send({type:'set_model',provider,modelId:'b'}); await until(e=>plainStatus(e)==='● LiteLLM b');
   send({type:'set_model',provider,modelId:'auto'}); await until(e=>plainStatus(e)==='⇄ LiteLLM auto');
+  // A digest between tool call and result must not replace the main task's route.
+  assisted = true;
+  const start = requests.length;
+  await save('settings.json',{advisor:true});
+  const advisor = fileURLToPath(new URL('../extensions/advisor.ts',import.meta.url));
+  await run('-e',advisor,'-e',extras[1],'--model',`${provider}/auto`,'-p','inspect context');
+  assert.deepEqual(requests.slice(start).map(([,body])=>body.model),
+    ['decision-model','a','decision-model','b','a']);
   config.router.enabled=false; await save('litellm.json',config);
   assert.doesNotMatch((await run('--list-models',provider)).stdout,/\bauto\b/);
 });

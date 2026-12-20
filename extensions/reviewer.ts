@@ -746,7 +746,7 @@ export default function (pi: ExtensionAPI) {
             : "(no model configured)";
         const skillInfo = skill ? `${skill.name} (${skill.filePath})` : "none (using extensions/reviewer.md)";
         ctx.ui.notify(
-          `Reviewer: ${enabled ? "on" : "off"}\nReviewer model: ${modelInfo}\nReviewer thinking: ${thinkingInfo}\nReview skill: ${skillInfo}`,
+          `Reviewer: ${enabled ? "on" : "off"}\nReviewer model: ${modelInfo}\nReviewer thinking: ${thinkingInfo}\nReview skill: ${skillInfo}\nAccess: Bash can modify the workspace. Read-only is an instruction, not a sandbox.`,
           "info",
         );
         return;

@@ -27,6 +27,15 @@ test('fixed choice, bounded evidence and one call per task', async () => {
   assert.equal(calls,2);
 });
 
+test('a learner call in the same session does not evict an active task', async () => {
+  let calls = 0;
+  const router = createRouter(config,base,async () => { calls++; return answer(); })!;
+  await router.pick(catalog,[task],'s');
+  await router.pick(catalog,[{...task, timestamp:101, content:'learn'}],'s');
+  await router.pick(catalog,[task,{role:'toolResult',content:'done'}],'s');
+  assert.equal(calls,2);
+});
+
 test('disable invalid config without affecting manual models', () => {
   for (const raw of [undefined, {}, {...config, enabled:false}, {...config, fallback:'bad'}, {...config, candidates:[]}, {...config, endpoint:'https://other.test/decisions'}]) {
     assert.equal(createRouter(raw,base),undefined);

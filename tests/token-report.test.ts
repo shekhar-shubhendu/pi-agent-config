@@ -152,3 +152,20 @@ test("/tokens distinguishes a failed measurement without exposing the error text
   assert.match(report, /could not measure this request/);
   assert.doesNotMatch(report, /private prompt content/);
 });
+
+test("/tokens attributes recorded side calls and separates delivered reviews without double counting", () => {
+  const f = fixture();
+  const priced = { ...usage, cost: { total: 0.02 } };
+  f.entries.push(
+    { type: "message", message: { role: "assistant", usage: priced } },
+    { type: "usage", kind: "advisor", usage: priced },
+    { type: "usage", kind: "memory-learner", usage },
+    { type: "custom_message", customType: "reviewer-result", details: { result: { usage: { ...usage, cost: 0.03 } } } },
+  );
+  const report = f.report();
+  assert.match(report, /Session \(recorded\): input 1,050 · output 75 · total 1,125.*cost unknown/);
+  assert.match(report, /Advisor \(included\).*375.*\$0.0200/);
+  assert.match(report, /Memory learner \(included\).*375.*cost unknown/);
+  assert.match(report, /Reviewer \(separate\).*375.*\$0.0300/);
+  assert.match(report, /routing.*unknown/i);
+});

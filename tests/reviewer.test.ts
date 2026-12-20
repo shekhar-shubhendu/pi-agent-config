@@ -19,6 +19,7 @@ import {
   formatInspectorToolResult,
   isInspectorToggleKey,
   formatReviewerStatus,
+  formatReviewUsage,
   formatReviewModelDisplay,
   formatReviewWidgetTail,
   loadPersistedReviewerModel,
@@ -290,6 +291,7 @@ test("builds target-specific prompts and prefers code-review skill over fallback
     },
   });
   assert.equal(withSkill.useFallbackSystemPrompt, false);
+  assert.match(withSkill.taskPrompt, /Do not write files, including review reports/);
   assert.match(withSkill.taskPrompt, /<skill name="code-review"/);
   assert.match(withSkill.taskPrompt, /# Custom Code Review Skill/);
   assert.doesNotMatch(withSkill.taskPrompt, /name: code-review\ndescription:/);
@@ -630,4 +632,5 @@ test("runReviewSubagent publishes partial text separately from committed message
   assert.equal(result.usage.turns, 1);
   assert.equal(result.usage.input, 12);
   assert.equal(result.usage.output, 4);
+  assert.match(formatReviewUsage(result.usage), /cost unknown/);
 });

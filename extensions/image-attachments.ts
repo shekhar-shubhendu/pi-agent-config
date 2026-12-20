@@ -57,7 +57,7 @@ export default function (pi: ExtensionAPI) {
     },
   );
 
-  // Immediately detect pasted/drag-dropped image paths in the editor and replace with [#image N]
+  // Immediately detect pasted/drag-dropped local image paths in the editor and replace with [#image N]
   pi.on("session_start", (_event, ctx) => {
     nextImageId = 1;
     storedImages.clear();
@@ -130,7 +130,7 @@ export default function (pi: ExtensionAPI) {
     // Replace any raw paths still in event.text (e.g. instant Enter or RPC input)
     const { text: resolvedText, entries: inlineEntries } = await replaceImagePathsWithPlaceholders(
       event.text,
-      { cwd: ctx.cwd, allocateId, checkClipboard: true },
+      { cwd: ctx.cwd, allocateId, checkClipboard: true, fetchRemote: true },
     );
 
     for (const entry of inlineEntries) {

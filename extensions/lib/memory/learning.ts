@@ -213,6 +213,12 @@ export async function requestLearner(ctx: ExtensionContext, access: Access, conf
     // Raw provider errors may contain request text or credentials.
     throw new Error("Memory learner request failed before a response completed. Check the learner model and provider connection, then retry.");
   }
+  if (result.usage) {
+    try {
+      access.appendUsage?.({ kind: "memory-learner", provider: result.provider || model.provider,
+        model: result.model || model.id, usage: result.usage });
+    } catch { /* Accounting must not invalidate a completed learner request. */ }
+  }
   switch (result.stopReason) {
     case "stop": break;
     case "error": throw new Error("Memory learner stopped because the model provider reported an error. Verify that an ordinary prompt works with the same model.");

@@ -40,23 +40,26 @@ export function createRouter(raw: unknown, baseUrl: string, request: typeof fetc
   if (!url || !['http:', 'https:'].includes(url.protocol) || url.origin !== new URL(baseUrl).origin || url.username || url.password) return;
 
   const ids = new Set(candidates.map(c => c.id));
-  // One active task per session. Bound history even for long-lived extension hosts.
-  const last = new Map<string, { task: string; pick: Pick }>();
+  // Side calls (Advisor, Memory) can share the session while a tool task is active.
+  const routes = new Map<string, Pick>();
   return {
     ids,
-    async pick(catalog: readonly CatalogEntry[], messages: readonly Evidence[], session = '', key?: string, signal?: AbortSignal): Promise<Pick> {
+    async pick(catalog: readonly CatalogEntry[], messages: readonly Evidence[], session = '', key?: string, signal?: AbortSignal, promptTimestamp?: number): Promise<Pick> {
       signal?.throwIfAborted();
-      const user = messages.findLast(m => m.role === 'user');
+      // Pi projects custom entries (meter, advisor notes) as user messages.
+      // Match the real prompt when present; standalone requests have their own user.
+      const prompt = promptTimestamp == null ? undefined : messages.find(m => m.role === 'user' && m.timestamp === promptTimestamp);
+      const user = prompt ?? messages.findLast(m => m.role === 'user');
       if (!user) throw new Error('LiteLLM auto requires a user request.');
       const image = messages.some(m => Array.isArray(m.content) && m.content.some(p => p?.type === 'image'));
       const choices = candidates.filter(c => catalog.some(m => m.id === c.id && (!image || m.input.includes('image'))));
       if (!choices.length) throw new Error('No eligible LiteLLM router candidate. Check the shortlist and image support.');
       const input = excerpt(user.content) || (image ? '[image request]' : '[no text]');
-      const task = JSON.stringify([user.timestamp, input]);
-      const cached = last.get(session);
-      if (cached?.task === task) {
-        if (!choices.some(c => c.id === cached.pick.id)) throw new Error('Pinned LiteLLM model no longer eligible; start a new task with a compatible model.');
-        return cached.pick;
+      const task = JSON.stringify([session, user.timestamp, input]);
+      const cached = routes.get(task);
+      if (cached) {
+        if (!choices.some(c => c.id === cached.id)) throw new Error('Pinned LiteLLM model no longer eligible; start a new task with a compatible model.');
+        return cached;
       }
       let pick: Pick;
       if (choices.length === 1) pick = { id: choices[0].id, reason: 'only eligible model' };
@@ -72,8 +75,8 @@ export function createRouter(raw: unknown, baseUrl: string, request: typeof fetc
         }
       }
       signal?.throwIfAborted();
-      if (last.size >= 64 && !last.has(session)) last.delete(last.keys().next().value!);
-      last.set(session, { task, pick });
+      if (routes.size >= 64 && !routes.has(task)) routes.delete(routes.keys().next().value!);
+      routes.set(task, pick);
       return pick;
     },
   };

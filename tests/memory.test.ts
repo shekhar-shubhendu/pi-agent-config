@@ -664,6 +664,12 @@ test("checkpoints have bounded structured state, stable IDs and project isolatio
   const other = new MemoryStore(database, resolveProject(otherDir));
   t.after(() => other.close());
   assert.equal(other.getCheckpoint(one.id), undefined);
+  assert.equal(other.deleteCheckpoint(one.id), false);
+  assert.equal(store.deleteCheckpoint(one.id), true);
+  assert.equal(store.getCheckpoint(one.id), undefined);
+  assert.ok(store.saveCheckpoint(draft, "pi-session", undefined, 2).id > two.id);
+  for (let i = 0; i < 24; i++) store.saveCheckpoint(draft, "pi-session", undefined, 26);
+  assert.equal(store.listCheckpoints().at(-1)?.id, two.id, "oldest checkpoint must be discoverable for deletion");
   assert.deepEqual(other.listCheckpoints(), []);
   assert.throws(() => other.saveCheckpoint(draft, "pi-session", undefined, 2), /Related memory changed/);
   store.finishLearning({ session: "pi-session", entry: "entry-id" });

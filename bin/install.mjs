@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { mutateSettings } from "../extensions/lib/settings-store.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -120,52 +121,19 @@ function main() {
   }
 
   const settingsPath = getSettingsPath(flags.local);
-  let settings = {};
-
-  if (fs.existsSync(settingsPath)) {
-    const raw = fs.readFileSync(settingsPath, "utf8");
-    try {
-      settings = JSON.parse(raw);
-    } catch (err) {
-      console.error(`Error: Failed to parse ${settingsPath}: ${err.message}`);
-      process.exit(1);
-    }
-  }
-
   const mode = flags.remove ? "remove" : flags.only ? "only" : "add";
   let result;
-  try {
-    result = updateSettingsPackages(settings, {
-      mode,
-      extensions: resolved,
-      available,
-    });
-  } catch (err) {
-    console.error(`Error: ${err.message}`);
+  const saved = mutateSettings((settings) => {
+    result = updateSettingsPackages(settings, { mode, extensions: resolved, available });
+    return result.changed ? { packages: result.settings.packages } : {};
+  }, { path: settingsPath });
+  if (!saved.ok) {
+    console.error(`Error: ${saved.error}`);
     process.exit(1);
   }
-
-  if (result.changed) {
-    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
-    fs.writeFileSync(settingsPath, `${JSON.stringify(result.settings, null, 2)}\n`, "utf8");
-  }
-
-  if (mode === "remove") {
-    if (!result.changed) {
-      console.log(`pi-agent-config is not configured in ${settingsPath}; nothing to remove.`);
-    } else if (result.removedPackage) {
-      console.log(`Removed pi-agent-config from ${settingsPath} (no extensions remaining).`);
-    } else {
-      console.log(
-        `Updated ${settingsPath}. Enabled extensions: ${result.extensions.join(", ")}`
-      );
-    }
-  } else {
-    console.log(
-      `Updated ${settingsPath}. Enabled extensions: ${result.extensions.join(", ")}`
-    );
-    console.log("Restart Pi or run /reload to apply.");
-  }
+  console.log(`${result.changed ? "Updated" : "Unchanged"} ${settingsPath}`);
+  console.log(`Before: ${result.before}\nAfter: ${result.after}`);
+  if (result.changed) console.log("Restart Pi or run /reload to apply.");
 }
 
 main();

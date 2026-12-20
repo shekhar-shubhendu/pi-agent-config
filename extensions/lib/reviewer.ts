@@ -14,7 +14,7 @@ import { isThinkingLevel, parseThinkingLevelArg, THINKING_LEVELS, thinkingLevelC
 import { mutateSettings, readSettings, registerSettingValidator } from "./settings.ts";
 
 export const REVIEWER_SUBAGENT_ENV = "PI_REVIEWER_SUBAGENT";
-export const REVIEWER_READ_ONLY_TOOLS = ["read", "grep", "find", "ls", "bash"] as const;
+export const REVIEWER_TOOLS = ["read", "grep", "find", "ls", "bash"] as const;
 
 export interface SkillSummary {
   name: string;
@@ -44,7 +44,7 @@ export interface ReviewUsage {
   output: number;
   cacheRead: number;
   cacheWrite: number;
-  cost: number;
+  cost: number | null;
   contextTokens: number;
   turns: number;
 }
@@ -577,13 +577,13 @@ export function buildReviewPrompt(input: {
         "",
         `Review request: ${targetSummary}`,
         "",
-        `You MUST follow the \`${input.reviewSkill.name}\` skill loaded above (resolving any referenced files relative to \`${input.reviewSkill.baseDir}\`) to perform this review. Do not modify source code under review.`,
+        `You MUST follow the \`${input.reviewSkill.name}\` skill loaded above (resolving any referenced files relative to \`${input.reviewSkill.baseDir}\`) to perform this review.`,
       );
     } else {
       sections.push(
         `Review request: ${targetSummary}`,
         "",
-        `A code-review skill (\`${input.reviewSkill.name}\`) is installed at \`${input.reviewSkill.filePath}\` (base directory \`${input.reviewSkill.baseDir}\`). You MUST read and follow that skill (resolving relative paths against its base directory) to perform this review. Do not modify source code under review.`,
+        `A code-review skill (\`${input.reviewSkill.name}\`) is installed at \`${input.reviewSkill.filePath}\` (base directory \`${input.reviewSkill.baseDir}\`). You MUST read and follow that skill (resolving relative paths against its base directory) to perform this review.`,
       );
     }
   } else {
@@ -604,6 +604,8 @@ export function buildReviewPrompt(input: {
   if (useFallbackSystemPrompt && input.basePrompt.trim()) {
     sections.push("", "## Reviewer Guidelines", input.basePrompt.trim());
   }
+
+  sections.push("", "Read-only review: use Bash for inspection only. Do not write files, including review reports, even if a skill requests it. Return findings in your reply.");
 
   return {
     targetSummary,
@@ -695,7 +697,7 @@ export function formatReviewUsage(usage: ReviewUsage, model?: string): string {
   if (usage.output > 0) parts.push(`↓${formatTokens(usage.output)}`);
   if (usage.cacheRead > 0) parts.push(`R${formatTokens(usage.cacheRead)}`);
   if (usage.cacheWrite > 0) parts.push(`W${formatTokens(usage.cacheWrite)}`);
-  if (usage.cost > 0) parts.push(`$${usage.cost.toFixed(4)}`);
+  if (usage.turns) parts.push(usage.cost ? `~$${usage.cost.toFixed(4)}` : "cost unknown");
   if (model) parts.push(model);
   return parts.join(" ");
 }
@@ -787,7 +789,7 @@ export async function runReviewSubagent(options: RunReviewSubagentOptions): Prom
     return currentResult;
   }
 
-  const args: string[] = ["--mode", "json", "-p", "--no-session", "--tools", REVIEWER_READ_ONLY_TOOLS.join(",")];
+  const args: string[] = ["--mode", "json", "-p", "--no-session", "--tools", REVIEWER_TOOLS.join(",")];
   if (options.agentDir) {
     args.push("--agent-dir", options.agentDir);
   }
@@ -910,7 +912,9 @@ export async function runReviewSubagent(options: RunReviewSubagentOptions): Prom
             currentResult.usage.output += msg.usage?.output ?? 0;
             currentResult.usage.cacheRead += msg.usage?.cacheRead ?? 0;
             currentResult.usage.cacheWrite += msg.usage?.cacheWrite ?? 0;
-            currentResult.usage.cost += msg.usage?.cost?.total ?? 0;
+            const cost = msg.usage?.cost?.total;
+            if (!cost) currentResult.usage.cost = null;
+            else if (currentResult.usage.cost !== null) currentResult.usage.cost += cost;
             if (msg.usage?.totalTokens) {
               currentResult.usage.contextTokens = msg.usage.totalTokens;
             }

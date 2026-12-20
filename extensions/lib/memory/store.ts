@@ -340,15 +340,19 @@ export class MemoryStore {
     return { ...JSON.parse(String(body)), ...fields } as Checkpoint;
   }
 
-  listCheckpoints(limit = 25): Pick<Checkpoint, "id" | "task" | "createdAt">[] {
+  listCheckpoints(): Pick<Checkpoint, "id" | "task" | "createdAt">[] {
     return this.db.prepare(`SELECT id, json_extract(body, '$.task') AS task, created_at AS createdAt
-      FROM checkpoints WHERE project_id = ? ORDER BY id DESC LIMIT ?`).all(this.project.id, limit) as unknown as Pick<Checkpoint, "id" | "task" | "createdAt">[];
+      FROM checkpoints WHERE project_id = ? ORDER BY id DESC`).all(this.project.id) as unknown as Pick<Checkpoint, "id" | "task" | "createdAt">[];
+  }
+
+  deleteCheckpoint(id: number): boolean {
+    return !!this.db.prepare("DELETE FROM checkpoints WHERE project_id = ? AND id = ?").run(this.project.id, id).changes;
   }
 
   saveCheckpoint(draft: CheckpointDraft, session: string, entry: string | undefined, max: number): Checkpoint {
     return transaction(this.db, () => {
       const count = this.db.prepare("SELECT count(*) AS n FROM checkpoints WHERE project_id = ?").get(this.project.id)?.n;
-      if (Number(count) >= max) throw new Error("Project checkpoints are at capacity. Increase memory.maxCheckpointsPerProject to save another.");
+      if (Number(count) >= max) throw new Error("Project checkpoints are at capacity. Use /memory delete-checkpoint <id> or increase memory.maxCheckpointsPerProject.");
       if (draft.relatedMemoryIds.some(id => !this.get(id))) throw new Error("Related memory changed since review; retry checkpoint.");
       const date = now();
       this.registerProject(date);

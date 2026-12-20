@@ -24,20 +24,8 @@
  * Values are validated on read (warnings, so a hand-edited file never stops Pi
  * from starting) and on write (errors, so a bad value is never persisted).
  */
-import {
-  closeSync,
-  existsSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-  watch,
-  writeSync,
-  type FSWatcher,
-} from "node:fs";
+import { existsSync, readFileSync, watch, type FSWatcher } from "node:fs";
+import { mutateSettings as writeSettings } from "./settings-store.mjs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -53,10 +41,6 @@ export interface SettingsOptions {
 }
 
 const SETTINGS_FILE = "settings.json";
-const LOCK_RETRY_MS = 10;
-const DEFAULT_LOCK_TIMEOUT_MS = 2_000;
-/** A lock this old belongs to a process that died while holding it. */
-const LOCK_STALE_MS = 5_000;
 
 /**
  * The agent config directory, mirroring Pi's `getAgentDir()`: `--agent-dir` and
@@ -79,10 +63,6 @@ export function defaultSettingsPath(): string {
   return join(defaultAgentDir(), SETTINGS_FILE);
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function isPlainObject(value: unknown): value is SettingsObject {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -102,28 +82,6 @@ export function readSettings(path: string = defaultSettingsPath()): SettingsObje
   }
 }
 
-type StrictRead = { ok: true; settings: SettingsObject } | { ok: false; error: string };
-
-/** Strict read used before a write: refuse to clobber a file we cannot parse. */
-function readSettingsForWrite(path: string): StrictRead {
-  if (!existsSync(path)) return { ok: true, settings: {} };
-  let raw: string;
-  try {
-    raw = readFileSync(path, "utf8");
-  } catch (error) {
-    return { ok: false, error: `Cannot read ${path}: ${errorMessage(error)}` };
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return { ok: false, error: `${path} is not valid JSON; not saving. Fix the file, then retry.` };
-  }
-  if (!isPlainObject(parsed)) {
-    return { ok: false, error: `${path} is not a JSON object; not saving. Fix the file, then retry.` };
-  }
-  return { ok: true, settings: parsed };
-}
 
 // ---------------------------------------------------------------------------
 // Validation
@@ -179,96 +137,6 @@ export function readSettingsWithWarnings(path: string = defaultSettingsPath()): 
   return { settings, warnings, malformed };
 }
 
-// ---------------------------------------------------------------------------
-// Locking and atomic writes
-// ---------------------------------------------------------------------------
-
-/** Blocking sleep, so lock retries stay synchronous without spinning. */
-function sleepSync(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-/**
- * Cross-process mutex. Node serializes synchronous handlers within one process,
- * so the lock file is what protects two Pi windows from each other.
- */
-function acquireLock(path: string, timeoutMs: number): () => void {
-  const lockPath = `${path}.lock`;
-  mkdirSync(dirname(lockPath), { recursive: true });
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    try {
-      const fd = openSync(lockPath, "wx");
-      try {
-        writeSync(fd, `${process.pid}\n`);
-      } finally {
-        closeSync(fd);
-      }
-      return () => {
-        try {
-          unlinkSync(lockPath);
-        } catch {
-          // Already gone; nothing to release.
-        }
-      };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      try {
-        if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) {
-          unlinkSync(lockPath);
-          continue;
-        }
-      } catch {
-        // The owner released it between EEXIST and stat; retry immediately.
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`timed out waiting for ${lockPath} (another Pi session is writing settings)`);
-      }
-      sleepSync(LOCK_RETRY_MS);
-    }
-  }
-}
-
-/**
- * Write to a temp file in the same directory, fsync it, then rename. The rename
- * is atomic, so a reader either sees the old file or the new one, never a
- * truncated one.
- */
-function writeFileAtomic(path: string, contents: string): void {
-  const directory = dirname(path);
-  mkdirSync(directory, { recursive: true });
-  const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
-  const fd = openSync(tmp, "w");
-  try {
-    writeSync(fd, contents);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  try {
-    renameSync(tmp, path);
-  } catch (error) {
-    try {
-      unlinkSync(tmp);
-    } catch {
-      // Best effort cleanup only.
-    }
-    throw error;
-  }
-  // Persist the rename itself where the platform allows it.
-  try {
-    const dirFd = openSync(directory, "r");
-    try {
-      fsyncSync(dirFd);
-    } finally {
-      closeSync(dirFd);
-    }
-  } catch {
-    // Not supported everywhere (Windows); the rename still happened.
-  }
-}
-
 /**
  * Read-modify-write the settings file under the lock. `mutate` receives the
  * current settings and returns the keys to write; `undefined` removes a key.
@@ -279,27 +147,7 @@ export function mutateSettings(
   mutate: (settings: SettingsObject) => SettingsObject,
   options: SettingsOptions = {},
 ): SettingsResult {
-  const path = options.path ?? defaultSettingsPath();
-  let release: (() => void) | undefined;
-  try {
-    release = acquireLock(path, options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS);
-    const current = readSettingsForWrite(path);
-    if (!current.ok) return current;
-    const patch = mutate({ ...current.settings });
-    const problems = Object.keys(patch).flatMap((key) => validateKey(key, patch[key]));
-    if (problems.length > 0) return { ok: false, error: problems.join("; ") };
-    const next: SettingsObject = { ...current.settings };
-    for (const [key, value] of Object.entries(patch)) {
-      if (value === undefined) delete next[key];
-      else next[key] = value;
-    }
-    writeFileAtomic(path, `${JSON.stringify(next, null, 2)}\n`);
-    return { ok: true };
-  } catch (error) {
-    return { ok: false, error: `Cannot write ${path}: ${errorMessage(error)}` };
-  } finally {
-    release?.();
-  }
+  return writeSettings(mutate, { ...options, path: options.path ?? defaultSettingsPath() }, validateKey);
 }
 
 /** Merge top-level keys; `undefined` deletes the key. */

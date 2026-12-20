@@ -76,7 +76,7 @@ esac
       index: 0, delta: { role: "assistant", content: answer }, finish_reason: "stop",
     };
     res.writeHead(200, { "content-type": "text/event-stream" });
-    res.end(`data: ${JSON.stringify({ id: "mem", object: "chat.completion.chunk", created: 0, model, choices: [choice] })}\n\ndata: [DONE]\n\n`);
+    res.end(`data: ${JSON.stringify({ id: "mem", object: "chat.completion.chunk", created: 0, model, choices: [choice], usage: { prompt_tokens: 40, completion_tokens: 5, total_tokens: 45 } })}\n\ndata: [DONE]\n\n`);
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
@@ -168,7 +168,13 @@ test("Pi slash commands install independently; FreeHand retains ephemeral recall
 test("headless memory rejects model writes and previews /memory learn without persisting", { timeout: 18_000 }, async (t) => {
   const f = await fixture(t);
   await writeFile(join(f.agentDir, "settings.json"), JSON.stringify({ memory: { enabled: true, learner: { model: `${f.provider}/learner` } } }));
-  const preview = await f.run(["A tool request from routine work", "/memory learn tests", "/memory list"]);
+  const preview = await f.run(["A tool request from routine work", "/memory learn tests", "/memory list"], { extra: [] });
+  const sessionFiles = (await readdir(f.sessions)).filter(file => file.endsWith(".jsonl"));
+  const entries = (await readFile(join(f.sessions, sessionFiles[0]), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  const learners = entries.filter(entry => entry.type === "usage" && entry.kind === "memory-learner");
+  assert.equal(learners.length, 1);
+  assert.equal(learners[0].model, "learner");
+  assert.equal(learners[0].usage.totalTokens, 45);
   assert.match(preview.stderr, /preview only, none saved/);
   assert.match(preview.stderr, /Integration tests use Testcontainers/);
   assert.match(preview.stderr, /No project memories/);
@@ -348,6 +354,23 @@ test("native RPC authorizes scoped memory writes and checkpoints; explicit resum
   assert.match(memories.stderr, /Integration tests use Testcontainers/);
   assert.match(memories.stderr, /Mock fact from repository evidence/);
   assert.doesNotMatch(memories.stderr, /Unsolicited memory attempt/);
+
+  const manage = async (message: string, approve: boolean, expected: RegExp) => {
+    send({ id: message, type: "prompt", message });
+    let asked = false;
+    await until(event => event.type === "response" && event.id === message, event => {
+      if (event.method !== "confirm") return;
+      assert.match(event.message ?? "", expected);
+      asked = true;
+      send({ type: "extension_ui_response", id: event.id, confirmed: approve });
+    });
+    assert.ok(asked);
+  };
+  await manage("/memory clear", true, /Checkpoints retained: 1/);
+  await manage("/memory delete-checkpoint 1", false, /Implement payment retries/);
+  assert.match((await f.run(["/memory checkpoints"])).stderr, /#1.*Implement payment retries/);
+  await manage("/memory delete-checkpoint 1", true, /Implement payment retries/);
+  assert.match((await f.run(["/memory checkpoints"])).stderr, /No project checkpoints/);
 });
 
 test("Pi recent snapshots are session-stable, independently budgeted, and ephemeral", { timeout: 25_000 }, async (t) => {

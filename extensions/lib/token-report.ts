@@ -2,10 +2,19 @@ import type { Usage } from "@earendil-works/pi-ai";
 import type { ContextWithSystemEvent, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { hasRecallPart } from "./memory/retrieval.ts";
 
-type TokenUsage = Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite">;
-const emptyUsage = (): TokenUsage => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
-function addUsage(total: TokenUsage, usage?: TokenUsage) {
+type TokenUsage = Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite"> & { cost?: { total?: number } | number | null };
+function costOf(usage: TokenUsage) {
+  const value = typeof usage.cost === "number" ? usage.cost : usage.cost?.total;
+  // Pi also uses zero for models with no configured pricing.
+  return value && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+// Missing = no records; null = at least one unpriced request.
+type Totals = TokenUsage & { cost?: number | null };
+const emptyUsage = (): Totals => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+function addUsage(total: Totals, usage?: TokenUsage) {
   if (!usage) return;
+  const cost = costOf(usage);
+  total.cost = cost === undefined || total.cost === null ? null : (total.cost ?? 0) + cost;
   total.input += usage.input ?? 0;
   total.output += usage.output ?? 0;
   total.cacheRead += usage.cacheRead ?? 0;
@@ -80,7 +89,8 @@ const number = new Intl.NumberFormat("en-US");
 const n = (value: number) => number.format(value);
 function formatUsage(label: string, usage: TokenUsage) {
   const input = usage.input + usage.cacheRead + usage.cacheWrite;
-  return `${label}: input ${n(input)} · output ${n(usage.output)} · total ${n(input + usage.output)}\n` +
+  const cost = costOf(usage);
+  return `${label}: input ${n(input)} · output ${n(usage.output)} · total ${n(input + usage.output)} · ${cost ? `~$${cost.toFixed(4)}` : "cost unknown"}\n` +
     `  ${n(usage.input)} other input · ${n(usage.cacheRead)} cache read · ${n(usage.cacheWrite)} cache write`;
 }
 
@@ -106,8 +116,16 @@ export function registerTokenReport(pi: ExtensionAPI): void {
     handler: async (args, ctx) => {
       if (args.trim()) { ctx.ui.notify("Usage: /tokens", "info"); return; }
       const session = emptyUsage();
+      const advisor = emptyUsage(), learner = emptyUsage(), reviews = emptyUsage();
       for (const entry of ctx.sessionManager.getEntries()) {
         if (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary") addUsage(session, entry.usage);
+        if (entry.type === "usage" && entry.kind === "advisor") addUsage(advisor, entry.usage);
+        if (entry.type === "usage" && entry.kind === "memory-learner") addUsage(learner, entry.usage);
+        // Count only delivered review messages, never the tool's duplicate details.
+        if (entry.type === "custom_message" && entry.customType === "reviewer-result") {
+          const details = entry.details as { result?: { usage?: TokenUsage } } | undefined;
+          addUsage(reviews, details?.result?.usage);
+        }
         if (entry.type !== "message") continue;
         const { message } = entry;
         if (message.role !== "assistant" && message.role !== "toolResult") continue;
@@ -121,6 +139,10 @@ export function registerTokenReport(pi: ExtensionAPI): void {
       const context = ctx.getContextUsage();
       const rows = [usage ? formatUsage("Last request (provider)", usage) : "No completed request with usage yet.",
         formatUsage("Session (recorded)", session),
+        ...(advisor.cost !== undefined ? [formatUsage("Advisor (included)", advisor)] : []),
+        ...(learner.cost !== undefined ? [formatUsage("Memory learner (included)", learner)] : []),
+        ...(reviews.cost !== undefined ? [formatUsage("Reviewer (separate)", reviews)] : []),
+        "Session includes recorded messages, summaries and usage entries. Routing decision costs are unknown and excluded.",
         `Current context: ${context?.tokens == null ? "unknown" : n(context.tokens)}${context?.contextWindow ? ` / ${n(context.contextWindow)}` : ""}`];
       if (size === "failed") {
         rows.push("Input breakdown unavailable: could not measure this request.");

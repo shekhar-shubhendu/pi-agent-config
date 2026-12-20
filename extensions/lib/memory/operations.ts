@@ -1,3 +1,4 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { runGitleaks } from "../secret-scanner.ts";
 import type { MemoryConfig } from "./config.ts";
 import { formatObservation, type Candidate, type Memory, type Source } from "./records.ts";
@@ -59,6 +60,7 @@ export interface Access {
   enabled(): { store: MemoryStore; config: MemoryConfig };
   admin(): MemoryStore;
   confirm?: Confirm;
+  appendUsage?: ExtensionAPI["appendUsage"];
   scan(text: string, signal: AbortSignal): Promise<void>;
   signal: AbortSignal;
 }

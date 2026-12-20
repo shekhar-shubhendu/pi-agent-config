@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -120,13 +120,20 @@ test("updateSettingsPackages merges additively, replaces with --only, and remove
   assert.deepEqual(removedLast.settings.packages, []);
 });
 
-test("updateSettingsPackages converts string package entry to filtered object", () => {
+test("updateSettingsPackages only narrows a full install on explicit only or remove", () => {
   const initial = {
     packages: ["https://github.com/shekhar-shubhendu/pi-agent-config"],
   };
 
+  for (const entry of [initial.packages[0], { source: initial.packages[0], skills: [] }]) {
+    const result = updateSettingsPackages({ packages: [entry] }, {
+      mode: "add", extensions: ["extensions/freehand-like.ts"], available: SAMPLE_AVAILABLE,
+    });
+    assert.equal(result.changed, false);
+    assert.deepEqual(result.settings.packages, [entry]);
+  }
   const narrowed = updateSettingsPackages(initial, {
-    mode: "add",
+    mode: "only",
     extensions: ["extensions/freehand-like.ts"],
     available: SAMPLE_AVAILABLE,
   });
@@ -252,6 +259,30 @@ test("CLI integration: installs globally via PI_CODING_AGENT_DIR and locally via
     env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
   });
   assert.equal(badRun.status, 1);
-  assert.match(badRun.stderr, /Failed to parse/);
+  assert.match(badRun.stderr, /not valid JSON/);
   assert.equal(await readFile(badPath, "utf8"), "{ bad json");
+});
+
+test("installed CLI reports before/after and respects the Pi settings lock", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-npx-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pkg = join(dir, "node_modules/pi-agent-config");
+  for (const path of ["bin", "package.json", "extensions/lib"]) {
+    await cp(join(REPO_ROOT, path), join(pkg, path), { recursive: true });
+  }
+  const settings = join(dir, "settings.json");
+  const full = JSON.stringify({ packages: [DEFAULT_PACKAGE_SOURCE] });
+  await writeFile(settings, full);
+  const run = (...args: string[]) => spawnSync(process.execPath, [join(pkg, "bin/install.mjs"), ...args], {
+    encoding: "utf8", env: { ...process.env, PI_CODING_AGENT_DIR: dir },
+  });
+  const add = run("reviewer");
+  assert.equal(add.status, 0, add.stderr);
+  assert.match(add.stdout, /Before: all.*\nAfter: all/);
+  assert.equal(await readFile(settings, "utf8"), full);
+  await writeFile(`${settings}.lock`, "busy");
+  const busy = run("--only", "reviewer");
+  assert.equal(busy.status, 1);
+  assert.match(busy.stderr, /timed out/);
+  assert.equal(await readFile(settings, "utf8"), full);
 });

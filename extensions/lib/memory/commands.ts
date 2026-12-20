@@ -12,11 +12,11 @@ import { checkpointReference, fullObservation, indexLine, recallSelection, type 
 
 const COMMANDS = [
   "on", "off", "inherit", "global on", "global off", "master on", "master off", "recall on", "recall off", "recent on", "recent off", "recent count", "auto on", "auto off", "model", "model reset",
-  "learn", "learn --all", "timeline", "preview", "checkpoint", "checkpoints", "resume", "consolidate", "bootstrap", "bootstrap-deep", "remember", "list", "search", "recall", "show", "edit", "forget", "pin", "unpin", "clear", "stats", "export", "export json", "export markdown",
+  "learn", "learn --all", "timeline", "preview", "checkpoint", "checkpoints", "delete-checkpoint", "resume", "consolidate", "bootstrap", "bootstrap-deep", "remember", "list", "search", "recall", "show", "edit", "forget", "pin", "unpin", "clear", "stats", "export", "export json", "export markdown",
 ];
 
 export const memoryCompletions = (prefix: string) => COMMANDS.filter(value => value.startsWith(prefix)).map(value => ({ value, label: value }));
-const HELP = "Use /memory on|off|inherit, global|master|auto|recall on|off, recent on|off|count <n>, model [<provider/model>|reset], remember <text>, learn [topic|--all], bootstrap|bootstrap-deep, list, search|recall|preview <query>, timeline <id>, checkpoint|checkpoints|resume [id]|consolidate, show|edit|forget|pin|unpin <id>, clear, stats, or export [json|markdown].";
+const HELP = "Use /memory on|off|inherit, global|master|auto|recall on|off, recent on|off|count <n>, model [<provider/model>|reset], remember <text>, learn [topic|--all], bootstrap|bootstrap-deep, list, search|recall|preview <query>, timeline <id>, checkpoint|checkpoints|resume [id]|delete-checkpoint <id>|consolidate, show|edit|forget|pin|unpin <id>, clear, stats, or export [json|markdown].";
 
 export function memoryNotice(ctx: ExtensionCommandContext, text: string, type: "info" | "warning" | "error" = "info") {
   if (ctx.hasUI) ctx.ui.notify(text, type);
@@ -47,7 +47,7 @@ interface CommandState {
   memoryDir: string;
   settings(): MemorySettings;
   refreshStatus(): void;
-  queueResume(id: number): void;
+  queueResume(id: number | undefined): void;
   pendingResume(): number | undefined;
   recent(config: MemoryConfig, excluded: ReadonlySet<number>): ReturnType<typeof recentSelection> | undefined;
   learn(mode: "learn" | "bootstrap" | "bootstrap-deep", topic: string): Promise<void>;
@@ -164,6 +164,19 @@ Last completed learning: ${stats.lastLearned ?? "none"} · automatic recall ${co
       const rows = access.enabled().store.listCheckpoints();
       return tell(rows.length ? rows.map(row => `#${row.id} | ${row.createdAt} | ${row.task}`).join("\n") : "No project checkpoints.");
     }
+    case "delete-checkpoint": {
+      const id = memoryId(value);
+      if (!access.confirm) throw new Error("Deleting a checkpoint requires interactive approval.");
+      const store = access.admin();
+      const checkpoint = store.getCheckpoint(id);
+      if (!checkpoint) throw new Error("Checkpoint not found in this project.");
+      if (!await confirmAction(access.confirm, `Delete checkpoint #${id}?`, checkpointContext(checkpoint).text, access.signal)) return tell("Nothing deleted.");
+      if (access.admin() !== store) throw new Error("Project changed since review; retry deletion.");
+      access.signal.throwIfAborted();
+      if (!store.deleteCheckpoint(id)) return tell("Checkpoint already deleted.");
+      if (state.pendingResume() === id) state.queueResume(undefined);
+      return tell(`Deleted checkpoint #${id}.`);
+    }
     case "resume": {
       if (!ctx.isIdle()) throw new Error("Wait until Pi is idle before resuming a checkpoint.");
       const checkpoint = access.enabled().store.getCheckpoint(value ? memoryId(value) : undefined);
@@ -233,8 +246,9 @@ Last completed learning: ${stats.lastLearned ?? "none"} · automatic recall ${co
       if (!access.confirm) throw new Error("Clearing project memory requires interactive approval.");
       const store = access.admin();
       const reviewed = store.list(5_001);
-      if (!reviewed.length) return tell("No project memories to clear.");
-      if (!await confirmAction(access.confirm, "Clear project memory?", `Delete all ${reviewed.length} entries in this project, including pinned memories?`, access.signal)) return tell("Nothing deleted.");
+      const retained = `Checkpoints retained: ${store.stats().checkpointCount}.`;
+      if (!reviewed.length) return tell(`No project memories to clear. ${retained}`);
+      if (!await confirmAction(access.confirm, "Clear project memory?", `Delete all ${reviewed.length} observations in this project, including pinned memories? ${retained}`, access.signal)) return tell("Nothing deleted.");
       if (access.admin() !== store) throw new Error("Project changed since review; retry clear.");
       access.signal.throwIfAborted();
       const count = store.clear(reviewed);

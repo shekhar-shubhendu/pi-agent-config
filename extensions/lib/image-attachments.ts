@@ -443,6 +443,7 @@ export async function replaceImagePathsWithPlaceholders(
     cwd?: string;
     allocateId: () => number;
     checkClipboard?: boolean;
+    fetchRemote?: boolean;
     customClipboard?: ClipboardReader;
   },
 ): Promise<{ text: string; entries: StoredImageEntry[] }> {
@@ -485,7 +486,7 @@ export async function replaceImagePathsWithPlaceholders(
   // 3. HTTP/HTTPS image URLs
   const httpUrlRegex = /https?:\/\/[^\s"'<>)\]]+\.(?:png|jpe?g|gif|webp|svg|bmp|tiff?|ico|avif)(?:\?[^\s"'<>)\]]*)?/gi;
   let httpMatch: RegExpExecArray | null;
-  while ((httpMatch = httpUrlRegex.exec(text)) !== null) {
+  while (options.fetchRemote && (httpMatch = httpUrlRegex.exec(text)) !== null) {
     const attachment = await loadImageAttachmentFromUrl(httpMatch[0]);
     if (attachment) {
       let label = "web-image.png";

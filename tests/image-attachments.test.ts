@@ -348,6 +348,19 @@ test("full workflow: paste -> placeholder in editor -> delete placeholder -> sub
   assert.equal(contextRes.messages.length, 1);
   assert.equal(contextRes.messages[0].content[1].type, "text");
   assert.match(contextRes.messages[0].content[1].text, /^data:image\/jpeg;base64,/);
+
+  // Both the editor scan and the pasted-snippet fallback must stay local.
+  const url = "https://example.test/shot.png";
+  const fetchImage = t.mock.method(globalThis, "fetch", async () =>
+    new Response(TINY_PNG_BUFFER, { headers: { "content-type": "image/png" } }));
+  editorText = url;
+  terminalInputListener!(`\x1b[200~${url}\x1b[201~`);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(fetchImage.mock.callCount(), 0);
+  assert.equal(editorText, url);
+  const submitted = await eventHandlers.input[0]({ text: editorText, source: "interactive" }, mockCtx);
+  assert.equal(fetchImage.mock.callCount(), 1);
+  assert.equal(submitted.images[0].mimeType, "image/png");
 });
 
 test("deduplicates overlapping quoted file:// URLs and handles monotonic IDs across turns", async (t) => {

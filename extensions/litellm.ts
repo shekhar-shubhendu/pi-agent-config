@@ -186,7 +186,7 @@ function saveSnapshot(config: LiteLlmConfig, models: ChatModel[]): void {
   writeJson(snapshotPath(config), snapshot);
 }
 
-function providerConfig(config: LiteLlmConfig, models: ChatModel[], refresh: (signal?: AbortSignal) => Promise<ChatModel[]>, report: (id: string, reason: string) => void): ProviderConfig {
+function providerConfig(config: LiteLlmConfig, models: ChatModel[], refresh: (signal?: AbortSignal) => Promise<ChatModel[]>, promptTimestamp: () => number | undefined, report: (id: string, reason: string) => void): ProviderConfig {
   const router = createRouter(config.router, config.baseUrl);
   const routeApi = `litellm-router:${config.provider}`;
   let catalog = models;
@@ -213,7 +213,7 @@ function providerConfig(config: LiteLlmConfig, models: ChatModel[], refresh: (si
     ...(router && { streamSimple: (model, context, options) => lazyStream(model, async () => {
       const available = catalog;
       const picked = await router.pick(available, context.messages, options?.sessionId,
-        options?.apiKey ?? process.env[config.apiKeyEnv], options?.signal);
+        options?.apiKey ?? process.env[config.apiKeyEnv], options?.signal, promptTimestamp());
       const target = available.find(m => m.id === picked.id)!;
       const api = getApiProvider("openai-completions");
       if (!api) throw new Error("OpenAI completions adapter is unavailable.");
@@ -266,10 +266,16 @@ export default function (pi: ExtensionAPI) {
     return fetched;
   };
 
+  let promptTimestamp: number | undefined;
+  pi.on("context_with_system", ({ messages }) => {
+    promptTimestamp = messages.findLast(m => m.role === "user")?.timestamp;
+  });
+  pi.on("agent_end", () => { promptTimestamp = undefined; });
+
   const register = () => {
     if (!config) return;
     activeProvider = config.provider;
-    pi.registerProvider(activeProvider, providerConfig(config, models, refresh, (id, reason) => {
+    pi.registerProvider(activeProvider, providerConfig(config, models, refresh, () => promptTimestamp, (id, reason) => {
       lastRoute = `${activeProvider}/${id} (${reason})`;
       showRoute?.(id, reason);
     }));

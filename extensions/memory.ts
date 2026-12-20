@@ -159,6 +159,7 @@ export default function (pi: ExtensionAPI) {
         return { store: admin(), config: settings.global };
       },
       admin,
+      appendUsage: record => { active(); pi.appendUsage(record); },
       confirm: ctx.hasUI ? (title, text, signal) => ctx.ui.confirm(title, text, { signal, timeout: 60_000 }) : undefined,
       scan: (text, signal) => scanMemoryText(text, signal, memoryDir),
     };
@@ -311,7 +312,7 @@ export default function (pi: ExtensionAPI) {
         await memoryCommand(args, {
           ctx, access, memoryDir, paths: original.paths,
           settings: () => readMemorySettings(current(ctx).paths), refreshStatus: () => status(ctx),
-          queueResume: id => { access.enabled(); queuedResume = id; }, pendingResume: () => queuedResume,
+          queueResume: id => { if (id !== undefined) access.enabled(); queuedResume = id; }, pendingResume: () => queuedResume,
           recent: (config, excluded) => recentFor(original, config, excluded),
           async learn(mode, topic) {
             if (learning) throw new Error("Memory learning is already running.");

@@ -329,6 +329,7 @@ test(
     const disabledStatus = s2.waitForNew((e) => isNotify(e, "Reviewer: off\n"));
     s2.send({ type: "prompt", message: "/review status" });
     assert.match(String((await disabledStatus).message), /Reviewer model:.*reviewer-model/);
+    assert.match(String((await disabledStatus).message), /Bash.*not a sandbox/);
     const blockedCommand = s2.waitForNew((e) => isNotify(e, "Reviewer is off."));
     s2.send({ type: "prompt", message: "/review staged" });
     await blockedCommand;
