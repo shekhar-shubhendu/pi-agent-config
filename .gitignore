@@ -10,5 +10,11 @@ specs/
 docs/plans/
 docs/review/
 docs/specs/
-docs/
+# Ignore local docs except for the public guides.
+docs/*
+!/docs/contributing.md
+!/docs/data-and-privacy.md
+!/docs/extensions.md
+!/docs/installation.md
+!/docs/memory.md
 .codegraph
