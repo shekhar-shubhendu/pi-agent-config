@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { MemoryStore } from "../extensions/lib/memory/store.ts";
 import { resolveProject } from "../extensions/lib/memory/project.ts";
@@ -474,17 +473,14 @@ test("semantic recall is opt-in in preview and actual prompts with keyword fallb
       if (command ? (event.type === "response" && event.id === id) : event.type === "agent_end") return seen.join("\n");
     }
   };
-  const reader = new DatabaseSync(database, { readOnly: true });
-  try {
-    const deadline = performance.now() + 5_000;
-    for (;;) {
-      const exists = reader.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'memory_vectors'").get();
-      if (exists && reader.prepare("SELECT count(*) AS count FROM memory_vectors WHERE memory_id IN (?, ?)").get(target, second)?.count === 2) break;
-      assert(performance.now() < deadline, `semantic cache did not warm: ${errors}`);
-      await delay(25);
-    }
-  } finally { reader.close(); }
-  const preview = await ask("preview", "/memory preview release messaging", true);
+  // Cached vectors can be visible before the background indexing job finishes.
+  const deadline = performance.now() + 5_000;
+  let preview: string;
+  for (;;) {
+    preview = await ask("preview", "/memory preview release messaging", true);
+    if (!preview.includes("Semantic recall unavailable") || performance.now() >= deadline) break;
+    await delay(25);
+  }
   assert.match(preview, new RegExp(`#${target} +General · semantic`));
   await ask("hybrid", "release messaging");
   const received = () => content(f.requests.at(-1)?.messages.findLast(message => message.role === "user"));
