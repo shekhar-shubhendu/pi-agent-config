@@ -1,6 +1,7 @@
 import { stripVTControlCharacters } from "node:util";
 import type { Usage } from "@earendil-works/pi-ai";
 import type { ContextWithSystemEvent, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { frame, reportWidth } from "./report-frame.ts";
 import { hasRecallPart } from "./memory/retrieval.ts";
 
 type TokenUsage = Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite"> & { cost?: { total?: number } | number | null };
@@ -93,14 +94,6 @@ function table(header: string[], rows: string[][], heading: (text: string) => st
   const widths = header.map((label, i) => Math.max(label.length, ...rows.map(row => row[i].length)));
   const line = (row: string[]) => row.map((cell, i) => i ? cell.padStart(widths[i]) : cell.padEnd(widths[i])).join("  ");
   return [heading(line(header)), ...rows.map(line)];
-}
-
-function frame(lines: string[]) {
-  const lengths = lines.map(line => stripVTControlCharacters(line).length);
-  const width = Math.max(...lengths);
-  const edge = "─".repeat(width + 2);
-  const body = lines.map((line, i) => `│ ${line}${" ".repeat(width - lengths[i])} │`);
-  return [`╭${edge}╮`, ...body, `╰${edge}╯`].join("\n");
 }
 
 export function registerTokenReport(pi: ExtensionAPI): void {
@@ -200,8 +193,7 @@ export function registerTokenReport(pi: ExtensionAPI): void {
       rows.push("Routing costs are unknown and excluded.");
       const report = rows.join("\n");
       if (ctx.mode !== "tui") return ctx.ui.notify(report, "info");
-      // Allow for Pi's two status margins, the border and inner padding.
-      const available = (process.stdout.columns ?? 80) - 6;
+      const available = reportWidth();
       if (available > 0 && rows.some(row => stripVTControlCharacters(row).length > available)) {
         const { wrapTextWithAnsi } = await import("@earendil-works/pi-tui");
         ctx.ui.notify(frame(wrapTextWithAnsi(report, available)), "info");

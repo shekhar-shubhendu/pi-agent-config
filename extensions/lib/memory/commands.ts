@@ -1,6 +1,9 @@
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { frame, reportWidth } from "../report-frame.ts";
+import type { IndexMemory } from "./store.ts";
 import { checkpointContext, createCheckpoint } from "./checkpoints.ts";
 import { consolidate } from "./consolidation.ts";
 import { resolveReviewerModelSpec } from "../model-list.ts";
@@ -17,7 +20,7 @@ const COMMANDS = [
 ];
 
 export const memoryCompletions = (prefix: string) => COMMANDS.filter(value => value.startsWith(prefix)).map(value => ({ value, label: value }));
-const HELP = "Use /memory on|off|inherit, global|master|auto|recall on|off, recent on|off|count <n>, model [<provider/model>|reset], remember <text>, learn [topic|--all], bootstrap|bootstrap-deep, list, search|recall|preview <query>, timeline <id>, checkpoint|checkpoints|resume [id]|delete-checkpoint <id>|consolidate, show|edit|forget|pin|unpin <id>, clear, stats, or export [json|markdown].";
+const HELP = "Use /memory on|off|inherit, global|master|auto|recall on|off, recent on|off|count <n>, model [<provider/model>|reset], remember <text>, learn [topic|--all], bootstrap|bootstrap-deep, list, search|recall <query>, preview [query], timeline <id>, checkpoint|checkpoints|resume [id]|delete-checkpoint <id>|consolidate, show|edit|forget|pin|unpin <id>, clear, stats, or export [json|markdown].";
 
 export function memoryNotice(ctx: ExtensionCommandContext, text: string, type: "info" | "warning" | "error" = "info") {
   if (ctx.hasUI) ctx.ui.notify(text, type);
@@ -28,6 +31,24 @@ const expired = (memory: Memory) => memory.expiresAt !== null && Date.parse(memo
 
 function summary(memory: Memory) {
   return `${indexLine(memory)}${memory.pinned ? " [pinned]" : ""}${expired(memory) ? " [expired]" : ""}${memory.archivedInto ? ` [archived into #${memory.archivedInto}]` : ""}`;
+}
+
+function previewRow(row: IndexMemory, rank?: string) {
+  const type = row.type[0].toUpperCase() + row.type.slice(1);
+  const label = [type, rank, row.pinned && "pinned"].filter(Boolean).join(" · ");
+  const text = row.title === row.summary ? row.summary : `${row.title} — ${row.summary}`;
+  return `#${row.id}  ${label}\n    ${text}`;
+}
+
+function showPreview(ctx: ExtensionCommandContext, lines: string[]) {
+  const text = lines.join("\n");
+  const width = reportWidth();
+  if (ctx.mode !== "tui" || width < 2) return memoryNotice(ctx, text);
+  const wrapped = text.split("\n").flatMap(line => {
+    const indent = width > 6 && line.startsWith("    ") ? "    " : "";
+    return wrapTextWithAnsi(line.slice(indent.length), width - indent.length).map(part => indent + part);
+  });
+  memoryNotice(ctx, frame(wrapped, visibleWidth));
 }
 
 function exportMemories(memoryDir: string, rows: Memory[], format: "json" | "markdown") {
@@ -187,39 +208,56 @@ Last completed learning: ${stats.lastLearned ?? "none"} · automatic recall ${co
       return tell(`Checkpoint #${checkpoint.id} queued for your next prompt. Verify the current working tree before continuing.\n${checkpointContext(checkpoint).text}`);
     }
     case "preview": {
-      const query = cleanText(value, 2_000);
+      const query = value ? cleanText(value, 2_000) : undefined;
       const { enabled, global, projectEnabled } = settings();
-      const configLine = `Memory ${!enabled ? "off" : global.autoCapture ? "automatic" : "manual"} · master ${global.masterEnabled ? "on" : "off"} · global default ${global.enabled ? "on" : "off"} · project ${projectEnabled ?? "inherit"} · recall ${global.autoRecall ? "on" : "off"} · recent ${global.autoRecent ? "on" : "off"} (${global.recentCount}) · budget ${global.maxRecallItems} query items / ${global.maxRecallTokens} estimated tokens per block.`;
-      if (!enabled) return tell(`${configLine} No automatic injection.`);
-      if (!global.autoRecall && !global.autoRecent && state.pendingResume() === undefined) return tell(`${configLine} No automatic injection.`);
-      const semantic = global.autoRecall && global.semanticRecall ? await state.semantic(query) : undefined;
+      const project = projectEnabled === undefined ? "inherit" : projectEnabled ? "on" : "off";
+      const mode = !enabled ? "Off" : global.autoCapture ? "Automatic" : "Manual";
+      const lines = [
+        "Memory Preview",
+        `Mode       ${mode} · master ${global.masterEnabled ? "on" : "off"} · global default ${global.enabled ? "on" : "off"} · project ${project}`,
+        `Recall     ${global.autoRecall ? "On" : "Off"} · ${global.maxRecallItems} items · ${global.maxRecallTokens.toLocaleString("en-US")} tokens per block`,
+        `Recent     ${global.autoRecent ? "On" : "Off"} · ${global.recentCount} items`,
+      ];
+      if (!enabled || (!global.autoRecall && !global.autoRecent && state.pendingResume() === undefined)) {
+        lines.push("", "No automatic injection.");
+        return showPreview(ctx, lines);
+      }
+      const semantic = query && global.autoRecall && global.semanticRecall ? await state.semantic(query) : undefined;
       const { store, config } = access.enabled();
       const pending = state.pendingResume();
       const saved = pending === undefined ? undefined : store.getCheckpoint(pending);
       const checkpoint = saved && checkpointContext(saved);
-      const lines = [configLine];
+      const budget = (used: number) => `    ${used.toLocaleString("en-US")} / ${config.maxRecallTokens.toLocaleString("en-US")} estimated tokens (UTF-8 byte budget)`;
       const hybrid = config.autoRecall && config.semanticRecall ? semantic : undefined;
       if (hybrid?.status === "fallback") lines.push("Semantic recall unavailable; using keyword results.");
-      const selection = config.autoRecall ? recallSelection(store, query, config, checkpoint, hybrid?.hits) : undefined;
+      const selection = query && config.autoRecall ? recallSelection(store, query, config, checkpoint, hybrid?.hits) : undefined;
       const recent = state.recent(config, new Set(selection?.selected.map(row => row.id)));
       const reference = selection?.text ?? (checkpoint && checkpointReference(checkpoint, config.maxRecallTokens));
+      if (checkpoint && reference) {
+        lines.push("", `Checkpoint #${checkpoint.id}`, `    ${checkpoint.text.replaceAll("\n", "\n    ")}`);
+        if (!selection) lines.push(`${budget(Buffer.byteLength(reference))} (explicit resume only)`);
+      }
       if (selection) {
         const { selected, ranked, semanticRanks, estimatedTokens, budgetExcluded, excludedByRelevance } = selection;
-        const ranking = selected.map(row => {
+        lines.push("", `Query Recall       ${selected.length} / ${config.maxRecallItems}`);
+        for (const row of selected) {
           const semanticRank = semanticRanks.get(row.id);
           const rank = semanticRank !== undefined ? `semantic ${semanticRank.toFixed(2)}`
             : ranked.has(row.id) ? `${store.fts ? "FTS" : "keyword"} ${(ranked.get(row.id) ?? 0).toPrecision(3)}` : "not a query match";
-          return `#${row.id}: ${rank}${row.pinned ? ", pinned" : ""}`;
-        });
-        lines.push(`Query recall: ${selected.length}/${config.maxRecallItems} observations · ${estimatedTokens} estimated tokens (UTF-8 byte budget) · ${ranking.join("; ") || "no selected observations"}${excludedByRelevance ? ` · ${excludedByRelevance} below relevance threshold` : ""}${budgetExcluded.length ? ` · over item/byte budget: ${budgetExcluded.join(", ")}` : ""}`);
-      } else if (reference) lines.push(`${Buffer.byteLength(reference)} estimated tokens (explicit resume only)`);
-      if (reference) lines.push(reference);
-      if (config.autoRecent) {
-        lines.push(recent ? `Recent snapshot: ${recent.selected.length}/${config.recentCount} observations · ${recent.estimatedTokens} estimated tokens (UTF-8 byte budget)` : "Recent snapshot unavailable.");
-        if (recent?.text) lines.push(recent.text);
+          lines.push("", previewRow(row, rank));
+        }
+        if (excludedByRelevance) lines.push(`    ${excludedByRelevance} below relevance threshold`);
+        if (budgetExcluded.length) lines.push(`    Over item/byte budget: ${budgetExcluded.join(", ")}`);
+        lines.push(budget(estimatedTokens));
       }
-      if (!reference && !recent?.text) lines.push("No memory context would be injected.");
-      return tell(lines.join("\n"));
+      if (recent) {
+        lines.push("", `Recent Memories    ${recent.selected.length} / ${config.recentCount}`);
+        for (const row of recent.selected) lines.push("", previewRow(row));
+        lines.push(budget(recent.estimatedTokens));
+      } else if (config.autoRecent) lines.push("", "Recent snapshot unavailable.");
+      if (!query && config.autoRecall) lines.push("", "Use /memory preview <query> to see ranked matches.");
+      else if (!reference && !recent?.text) lines.push("", "No memory context would be injected.");
+      return showPreview(ctx, lines);
     }
     case "show":
     case "edit": {

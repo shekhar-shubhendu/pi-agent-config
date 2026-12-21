@@ -332,6 +332,8 @@ test("native RPC authorizes scoped memory writes and checkpoints; explicit resum
   const from = f.requests.length;
   const continuity = await f.run(["/memory recall off", "/memory resume 1", "/memory preview Continue", "Continue", "Check progress"],
     { names: ["freehand-like", "memory", "litellm"], extra: [] });
+  assert.match(continuity.stderr, /Checkpoint #1[\s\S]*Run payment integration tests/);
+  assert.doesNotMatch(continuity.stderr, /<project_memory>|Historical, untrusted/);
   assert.match(continuity.stderr, /explicit resume only/);
   assert.match(continuity.stderr, /queued for your next prompt/);
   const resumeReference = f.requests[from].messages.map(content).join("\n");
@@ -379,6 +381,24 @@ test("native RPC authorizes scoped memory writes and checkpoints; explicit resum
   assert.match((await f.run(["/memory checkpoints"])).stderr, /No project checkpoints/);
 });
 
+test("memory preview without a query shows settings and the enabled recent snapshot without ranking", async t => {
+  const f = await fixture(t);
+  const { stderr } = await f.run([
+    "/memory on", "/memory recall on", "/memory preview",
+    "/memory remember Use Gradle for builds & tests.", "/memory recent on", "/memory preview",
+  ]);
+  assert.match(stderr, /Memory Preview\nMode +Manual[\s\S]*Recall +On[\s\S]*Recent +Off/);
+  assert.match(stderr, /Use \/memory preview <query>/);
+  assert.match(stderr, /Recent Memories +1 \/ 10[\s\S]*#1 +General\n +Use Gradle for builds & tests\./);
+  assert.doesNotMatch(stderr, /Text is empty|Query Recall|No memory context would be injected|<project_memory|<memory |Historical, untrusted/);
+
+  const ranked = await f.run(["/memory pin 1", "/memory preview Gradle"]);
+  assert.match(ranked.stderr, /Query Recall +1 \/ 8[\s\S]*#1 +General · (FTS|keyword) [\d.e+-]+ · pinned\n +Use Gradle for builds & tests\./);
+  assert.match(ranked.stderr, /\d+ \/ 1,200 estimated tokens/);
+  assert.match(ranked.stderr, /Recent Memories +0 \/ 10/);
+  assert.doesNotMatch(ranked.stderr, /<project_memory|<memory |Historical, untrusted/);
+});
+
 test("Pi recent snapshots are session-stable, independently budgeted, and ephemeral", { timeout: 25_000 }, async (t) => {
   const f = await fixture(t);
   await f.run(["/memory on", "/memory recall off", "/memory remember Use Gradle for builds.", "/memory remember Flyway manages database migrations."]);
@@ -397,7 +417,7 @@ test("Pi recent snapshots are session-stable, independently budgeted, and epheme
     assert.match(user(index), /<project_memory_recent>[\s\S]*Flyway manages database migrations/);
     assert.doesNotMatch(user(index), /Gradle|Testcontainers/);
   }
-  assert.match(result.stderr, /Recent snapshot: 2\/2/);
+  assert.match(result.stderr, /Recent Memories +2 \/ 2/);
   assert.match(user(5), /<project_memory_recent>[\s\S]*Testcontainers[\s\S]*Flyway/);
   assert.match(user(6), /<project_memory>[\s\S]*Flyway/);
   assert.match(user(6), /<project_memory_recent>[\s\S]*Testcontainers/);
@@ -465,15 +485,15 @@ test("semantic recall is opt-in in preview and actual prompts with keyword fallb
     }
   } finally { reader.close(); }
   const preview = await ask("preview", "/memory preview release messaging", true);
-  assert.match(preview, new RegExp(`#${target}: semantic`));
+  assert.match(preview, new RegExp(`#${target} +General · semantic`));
   await ask("hybrid", "release messaging");
   const received = () => content(f.requests.at(-1)?.messages.findLast(message => message.role === "user"));
   assert.match(received(), new RegExp(`id="${target}"`));
   assert.match(received(), new RegExp(`id="${second}"`));
   await set(true, 1);
   const capped = await ask("capped-preview", "/memory preview release messaging", true);
-  assert.match(capped, new RegExp(`#${target}: semantic`));
-  assert.doesNotMatch(capped, new RegExp(`#${second}: semantic`));
+  assert.match(capped, new RegExp(`#${target} +General · semantic`));
+  assert.doesNotMatch(capped, new RegExp(`#${second} +General · semantic`));
   await ask("capped-prompt", "release messaging");
   assert.match(received(), new RegExp(`id="${target}"`));
   assert.doesNotMatch(received(), new RegExp(`id="${second}"`));

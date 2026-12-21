@@ -312,7 +312,7 @@ Each proposal cites a supporting file. Reruns follow the same review, duplicate 
 | `/memory bootstrap`, `/memory bootstrap-deep` | Seed memory from the Git index; deep mode also explores selected source and tests |
 | `/memory list`, `/memory stats` | Inspect entries, counts by type, checkpoints, total DB size, learning timestamp and budgets |
 | `/memory search <query>`, `/memory recall <query>` | List compact matches or show their bounded reference form |
-| `/memory timeline <id>`, `/memory preview <query>` | Show related observations in date order, or preview automatic injection and its rank/budget |
+| `/memory timeline <id>`, `/memory preview [query]` | Show related observations in date order, or preview recall settings and recent memories. Add a query to see ranked matches and budget usage. |
 | `/memory checkpoint`, `/memory checkpoints`, `/memory resume [id]` | Draft/approve, list, or queue a work snapshot |
 | `/memory consolidate` | Report overlaps, possible conflicts and expired observations; archive exact duplicates only after confirmation |
 | `/memory show <id>`, `/memory edit <id>` | Inspect an entry or edit its details; authored titles and summaries are kept |
@@ -384,7 +384,7 @@ Disabling Memory stops recall and learning. It does not erase existing data or s
 
 Recall injects compact summaries only when matches exist. The model sees these references and may repeat them. They are not instructions or a substitute for checking the working tree.
 
-- Use `/memory preview <query>` to inspect both blocks. Each has a separate `maxRecallTokens` budget estimated from UTF-8 bytes. Duplicates appear only once.
+- Use `/memory preview` to see recall settings and the recent snapshot (when enabled). Add a query, e.g. `/memory preview build tools`, to inspect both blocks. Each has a separate `maxRecallTokens` budget estimated from UTF-8 bytes. Duplicates appear only once.
 - New observations join the recent snapshot next session. Toggle recent mode or change the count to refresh it. Changed, expired, archived or forgotten items drop out without replacement.
 - The `memory` tool supports `search` with type, tag, file and pinned filters. Use `related` or `timeline` for context, `get` for details and provenance, and `recall` for compact lookups.
 
