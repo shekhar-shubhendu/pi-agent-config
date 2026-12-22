@@ -2,7 +2,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { MemoryStore } from "../extensions/lib/memory/store.ts";
 import { resolveProject } from "../extensions/lib/memory/project.ts";
@@ -18,12 +18,6 @@ interface Message { role: string; content?: string | { text?: string }[] }
 interface Request { model: string; messages: Message[]; tools?: { function: { name: string } }[] }
 const content = (message?: Message): string => typeof message?.content === "string" ? message.content : message?.content?.map(part => part.text ?? "").join("\n") ?? "";
 const extension = (name: string) => fileURLToPath(new URL(`../extensions/${name}.ts`, import.meta.url));
-const extracted = [{ key: "tests.integration", type: "convention", title: "Integration tests use Testcontainers.",
-  summary: "Run the integration suite with disposable services.", details: "Integration tests use Testcontainers. Start the Docker runtime before integration tests.",
-  tags: ["testing", "containers"], relatedFiles: ["tests/integration.ts"] }];
-const checkpoint = { task: "Implement payment retries", completed: ["Defined retry policy"], pending: ["Run payment integration tests"],
-  nextSteps: ["Verify the retry behavior"], relatedFiles: ["src/PaymentConsumer.java"] };
-
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "pi-memory-cli-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -48,33 +42,37 @@ esac
     requests.push(request);
     const { model, messages, tools } = request;
     const user = content(messages.findLast(message => message.role === "user"));
-    const planning = messages.some(message => /from availablePaths/.test(content(message)));
-    const bootstrapping = messages.some(message => /bounded snapshot of the Git index/.test(content(message)));
-    const learning = messages.some(message => /extract durable project knowledge/.test(content(message)));
-    const checkpointing = messages.some(message => /Produce a snapshot of ongoing work/.test(content(message)));
-    let answer = checkpointing ? JSON.stringify(checkpoint) : learning ? JSON.stringify(extracted) : "Mock response.";
-    if (planning) {
-      const paths = JSON.parse(user).availablePaths as string[];
-      answer = JSON.stringify(paths.slice(0, 1));
-    }
+    const bootstrapping = messages.some(message => /bounded snapshot of the current working tree/.test(content(message)));
+    const learning = messages.some(message => /a short handoff from completed Pi turns/.test(content(message)));
+    if (!learning && user.includes("Queue the other turn")) await delay(350);
+    let answer = user.includes("Internal continuation marker") ? "Background-only completion text." : "Mock response.";
     if (bootstrapping) {
       const files = JSON.parse(user).files as { path: string }[];
-      answer = JSON.stringify([{ key: "bootstrap.evidence", category: "convention", content: "Mock fact from repository evidence.", evidence: files.at(-1)?.path }]);
+      answer = JSON.stringify([{ key: "bootstrap.evidence", category: "convention", content: "Build with the project wrapper.", evidence: files[0]?.path }]);
     }
-    const toolName = user.includes("call context") ? "context" : "memory";
-    const memoryRead = /read memory (search|get|timeline|related|checkpoint)(?: (\d+))?/.exec(user);
-    const readId = Number(memoryRead?.[2] ?? "1");
-    const memoryArgs = memoryRead && (memoryRead[1] === "search" ? { action: "search", query: "Testcontainers", filters: { tag: "testing" } } :
-      memoryRead[1] === "get" ? { action: "get", ids: [readId] } : { action: memoryRead[1], id: readId });
-    const callTool = !planning && !learning && !checkpointing && !messages.slice(messages.findLastIndex(message => message.role === "user") + 1).some(message => message.role === "tool") &&
-      (user.includes("tool request") || user.includes("call context") || memoryRead) && tools?.some(tool => tool.function?.name === toolName);
+    if (learning) {
+      const { turns } = JSON.parse(user) as { turns: { evidence: string; messages: { text: string }[] }[] };
+      const observations = turns.flatMap(turn => {
+        const found = turn.messages.map(m => /Implement (retry|timeout|fallback) handling/.exec(m.text)?.[1]).find(Boolean);
+        return found ? [{ key: `behavior.${found}`, category: "decision", content: `Prefer bounded ${found} handling.`, evidence: turn.evidence }] : [];
+      });
+      answer = JSON.stringify({ observations, handoff: observations.length ? "Previous work added handling; run the integration checks next." : null });
+    }
+    const afterUser = messages.slice(messages.findLastIndex(message => message.role === "user") + 1);
+    const results = afterUser.filter(message => message.role === "tool");
+    const lookup = /What approach did we settle on for the publication footer|Internal continuation marker/.test(user);
+    const found = /#(\d+)/.exec(content(results.at(-1)));
+    const memoryArgs = lookup
+      ? (results.length === 0 ? { action: "search", query: "release annotations" } : results.length === 1 && found ? { action: "get", ids: [Number(found[1])] } : undefined)
+      : results.length === 0 && user.includes("tool request")
+        ? { action: "remember", content: "Testing uses JUnit." }
+        : undefined;
+    const callTool = !bootstrapping && !learning && memoryArgs && tools?.some(tool => tool.function?.name === "memory");
     const choice = callTool ? {
       index: 0,
       delta: { role: "assistant", tool_calls: [{
-        index: 0, id: "call_memory_test", type: "function",
-        function: { name: toolName, arguments: JSON.stringify(toolName === "context" ? { action: "list" } :
-          memoryArgs ?? (user.includes("disabled") ? { action: "recall", query: "Gradle" } :
-            { action: "remember", content: user.includes("approve") ? "Testing uses JUnit." : "Unsolicited memory attempt." })) },
+        index: 0, id: `call_memory_test_${results.length}`, type: "function",
+        function: { name: "memory", arguments: JSON.stringify(memoryArgs) },
       }] },
       finish_reason: "tool_calls",
     } : {
@@ -105,401 +103,256 @@ esac
   return { dir, agentDir, project, sessions, provider, args, env, requests, extensionArgs, run };
 }
 
-test("Pi slash commands install independently; FreeHand retains ephemeral recall across iterations and projects stay isolated", { timeout: 25_000 }, async (t) => {
-  const f = await fixture(t);
-  const untrusted = await f.run(["/memory on"], { approve: false });
-  assert.match(untrusted.stderr, /untrusted projects/);
-  // Created by memory alone, without even the configured provider extension.
-  const independent = async (...prompts: string[]) => {
-    const pending = promisify(execFile)("pi", ["--agent-dir", f.agentDir, "--approve", "-ne", "-e", extension("memory"), "--no-session", "-p", ...prompts],
-      { cwd: f.project, env: f.env, timeout: 10_000 });
-    pending.child.stdin?.end();
-    return pending;
-  };
-  const disabled = await independent("/memory remember The project uses Gradle.");
-  assert.match(disabled.stderr, /Memory is disabled/);
-  assert.ok(!(await readdir(f.agentDir)).includes("memory"), "disabled memory must not initialize storage");
-  const created = await independent("/memory on", "/memory remember The project uses Gradle.", "/memory remember The project uses Gradle.");
-  assert.match(created.stderr, /Effective memory: on/);
-  assert.match(created.stderr, /Saved #1:/);
-  assert.match(created.stderr, /Already remembered #1:/);
-  const exportResult = await independent("/memory export markdown");
-  const path = exportResult.stderr.match(/Exported 1 project memories to (.*)/)?.[1];
-  assert.ok(path);
-  assert.match(await readFile(path, "utf8"), /The project uses Gradle/);
-  await f.run(["Gradle call context"], { names: ["memory", "freehand-like", "litellm"], extra: [] });
-  assert.equal(f.requests.length, 2);
-  for (const { messages } of f.requests) {
-    assert.equal(messages.map(content).join("\n").match(/<project_memory>/g)?.length, 1);
-    assert.match(content(messages.find(message => message.role === "user" && content(message).includes("Gradle call context"))), /The project uses Gradle/);
-  }
-  const firstOrderRequests = f.requests.length;
-  await f.run(["Gradle call context"], { names: ["freehand-like", "memory", "gitleaks-guard", "litellm"], extra: [] });
-  assert.equal(f.requests.length, firstOrderRequests + 2, "manual mode never adds a learner call");
-  for (const { messages } of f.requests.slice(firstOrderRequests)) {
-    assert.equal(messages.map(content).join("\n").match(/<project_memory>/g)?.length, 1);
-  }
-  const sessionFiles = (await readdir(f.sessions)).filter(file => file.endsWith(".jsonl"));
-  assert.ok(sessionFiles.length > 0, "expected a saved Pi session to check for injected memory");
-  for (const file of sessionFiles) {
-    assert.doesNotMatch(await readFile(join(f.sessions, file), "utf8"), /<project_memory>/);
-  }
-  const localOff = await independent("/memory off", "/memory global on", "/memory list");
-  assert.match(localOff.stderr, /Memory is disabled/, "global on must preserve the project opt-out");
-  const hardOff = await independent("/memory on", "/memory master off", "/memory preview Gradle", "/memory remember Another fact.");
-  assert.match(hardOff.stderr, /master off/);
-  assert.match(hardOff.stderr, /Memory is disabled/, "master off takes priority over an explicit project on");
-  await independent("/memory master on", "/memory off");
-  const other = join(f.dir, "other-project");
-  await mkdir(other);
-  const isolated = await f.run(["/memory list", "Gradle"], { cwd: other });
-  assert.match(isolated.stderr, /No project memories/);
-  assert.doesNotMatch(f.requests.at(-1)!.messages.map(content).join("\n"), /<project_memory>/);
-
-  const inherited = await independent("/memory inherit", "/memory list", "/memory global off");
-  assert.match(inherited.stderr, /#1.*Gradle/, "existing projects can inherit global on again");
-  await f.run(["disabled tool request for Gradle"]);
-  const outgoing = f.requests.at(-1)!.messages;
-  assert.doesNotMatch(outgoing.map(content).join("\n"), /<project_memory>|The project uses Gradle/);
-  assert.match(content(outgoing.find(message => message.role === "tool")), /Memory is disabled/);
-  const reviewer = await f.run(["Gradle"], { environ: { PI_REVIEWER_SUBAGENT: "1" } });
-  assert.match(reviewer.stdout, /Mock response/);
-  assert.ok(!f.requests.at(-1)?.tools?.some(tool => tool.function?.name === "memory"));
-  await independent("/memory global on");
-  const existing = await independent("/memory list");
-  assert.match(existing.stderr, /#1.*Gradle/);
-});
-
-test("headless memory rejects model writes and previews /memory learn without persisting", { timeout: 18_000 }, async (t) => {
-  const f = await fixture(t);
-  await writeFile(join(f.agentDir, "settings.json"), JSON.stringify({ memory: { enabled: true, learner: { model: `${f.provider}/learner` } } }));
-  const preview = await f.run(["A tool request from routine work", "/memory learn tests", "/memory list"], { extra: [] });
-  const sessionFiles = (await readdir(f.sessions)).filter(file => file.endsWith(".jsonl"));
-  const entries = (await readFile(join(f.sessions, sessionFiles[0]), "utf8")).trim().split("\n").map(line => JSON.parse(line));
-  const learners = entries.filter(entry => entry.type === "usage" && entry.kind === "memory-learner");
-  assert.equal(learners.length, 1);
-  assert.equal(learners[0].model, "learner");
-  assert.equal(learners[0].usage.totalTokens, 45);
-  assert.match(preview.stderr, /preview only, none saved/);
-  assert.match(preview.stderr, /Integration tests use Testcontainers/);
-  assert.match(preview.stderr, /No project memories/);
-  assert.match(content(f.requests.find(request => request.messages.some(message => message.role === "tool"))?.messages.find(message => message.role === "tool")),
-    /approval/);
-  assert.equal(f.requests.filter(request => request.model === "learner").length, 1);
-  assert.doesNotMatch(f.requests.find(request => request.model === "learner")!.messages.map(content).join("\n"), /Unsolicited memory attempt/);
-  const blocked = await f.run(["We found MEMORY_TEST_SECRET in a tool fixture.", "/memory learn"]);
-  assert.match(blocked.stderr, /potential secret/);
-  assert.equal(f.requests.filter(request => request.model === "learner").length, 1, "secret context never reached the learner");
-});
-
-async function stageBootstrapFixture(project: string) {
-  const git = (...args: string[]) => promisify(execFile)("git", args, { cwd: project });
-  await git("init");
-  await writeFile(join(project, "README.md"), "Staged project docs.\n");
-  await writeFile(join(project, "index.ts"), "// Source evidence.\n");
-  await git("add", "README.md", "index.ts");
-}
-
-test("bootstrap and bootstrap-deep preview cited proposals in a new Pi session without writing", { timeout: 15_000 }, async (t) => {
-  const f = await fixture(t);
-  await stageBootstrapFixture(f.project);
-  const settings = join(f.agentDir, "settings.json");
-  await writeFile(settings, JSON.stringify({ memory: { enabled: true, learner: { thinking: "off", maxFactsPerRun: 3 } } }));
-  const shallow = await f.run([`/memory model ${f.provider}/learner`, "/memory model", "/memory bootstrap"]);
-  assert.ok(shallow.stderr.includes(`Memory learner model: ${f.provider}/learner`));
-  assert.deepEqual(JSON.parse(await readFile(settings, "utf8")).memory.learner,
-    { thinking: "off", maxFactsPerRun: 3, model: `${f.provider}/learner` });
-  assert.match(shallow.stderr, /preview only, none saved/);
-  assert.match(shallow.stderr, /Supporting Git index path: README.md/);
-  assert.equal(f.requests.length, 1);
-  const deep = await f.run(["/memory bootstrap-deep", "/memory list"]);
-  assert.match(deep.stderr, /Supporting Git index path: index.ts/);
-  assert.match(deep.stderr, /No project memories/);
-  assert.equal(f.requests.length, 3);
-  for (const { model, tools } of f.requests) {
-    assert.equal(model, "learner");
-    assert.equal(tools?.length ?? 0, 0);
-  }
-  const invalid = await f.run(["/memory model nonexistent/model"]);
-  assert.match(invalid.stderr, /nonexistent\/model/);
-  assert.equal(JSON.parse(await readFile(settings, "utf8")).memory.learner.model, `${f.provider}/learner`);
-  const reset = await f.run(["/memory model reset", "/memory bootstrap"]);
-  assert.match(reset.stderr, /Memory learner model: session default/);
-  assert.equal(f.requests.at(-1)?.model, "mock");
-  assert.deepEqual(JSON.parse(await readFile(settings, "utf8")).memory.learner, { thinking: "off", maxFactsPerRun: 3 });
-});
-
-test("native RPC authorizes scoped memory writes and checkpoints; explicit resume survives across Pi sessions", { timeout: 40_000 }, async (t) => {
+test("trusted opt-in enables model recall, but a private first prompt defers it", { timeout: 15_000 }, async t => {
   const f = await fixture(t);
   await writeFile(join(f.agentDir, "settings.json"), JSON.stringify({ memory: { enabled: true } }));
-  const nested = join(f.dir, "nested.ts");
-  await writeFile(nested, `export default pi => pi.registerCommand('nested', {
-    description: 'Simulate an extension-originated prompt', handler: () => { pi.sendUserMessage('nested tool request'); }
-  });\n`);
-  const pi = spawn("pi", [...f.args, ...f.extensionArgs(["memory", "litellm"]), "-e", nested, "--approve", "--no-session", "--mode", "rpc"], { cwd: f.project, env: f.env });
-  t.after(() => { pi.stdin.end(); pi.kill(); });
+  const db = new MemoryStore(join(f.agentDir, "memory", "memory.db"), resolveProject(f.project));
+  t.after(() => db.close());
+  const note = validateCandidate({ content: "Gradle builds all modules.", key: "build.gradle" });
+  db.save(note, { type: "manual", session: "old" }, 20, db.plan(note));
+  await f.run(["How do we use Gradle?"]);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /Gradle builds all modules/);
+  await f.run(["/memory on", "/memory private", "Private Gradle question", "Public Gradle question"]);
+  const privatePrompt = f.requests.find(r => r.messages.some(m => content(m).includes("Private Gradle question")));
+  assert.ok(privatePrompt);
+  assert.doesNotMatch(JSON.stringify(privatePrompt), /Gradle builds all modules/);
+  const publicPrompt = f.requests.find(r => r.messages.some(m => content(m).includes("Public Gradle question")));
+  assert.ok(publicPrompt);
+  assert.match(JSON.stringify(publicPrompt), /Gradle builds all modules/);
+});
+
+function openRpc(t: TestContext, f: Awaited<ReturnType<typeof fixture>>, extra: string[] = []) {
+  const child = spawn("pi", [...f.args, ...f.extensionArgs(["memory", "litellm"]), "--approve", "--mode", "rpc", ...extra], { cwd: f.project, env: f.env });
+  const lines = createInterface({ input: child.stdout });
+  t.after(() => { child.stdin.end(); child.kill(); lines.close(); });
+  const iter = lines[Symbol.asyncIterator]();
   let errors = "";
-  pi.stderr.setEncoding("utf8").on("data", chunk => { errors += chunk; });
-  const lines = createInterface({ input: pi.stdout });
-  const iterator = lines[Symbol.asyncIterator]();
-  t.after(() => lines.close());
-  const send = (payload: object) => pi.stdin.write(JSON.stringify(payload) + "\n");
-  type Event = { type: string; method?: string; title?: string; message?: string; command?: string; id: string; options?: string[] };
-  async function until(stop: (event: Event) => boolean, receive: (event: Event) => void = () => {}) {
-    while (true) {
-      const line = await iterator.next();
+  child.stderr.setEncoding("utf8").on("data", chunk => { errors += chunk; });
+  const send = (payload: object) => child.stdin.write(JSON.stringify(payload) + "\n");
+  let seq = 0;
+  type Event = { type: string; method?: string; title?: string; message?: string; id: string; options?: string[]; success?: boolean; error?: string };
+  async function ask(message: string, respond: (event: Event) => object = () => ({ cancelled: true })) {
+    const id = String(++seq);
+    const seen: Event[] = [];
+    send({ id, type: "prompt", message });
+    for (;;) {
+      const line = await iter.next();
       if (line.done) throw new Error(`Pi exited: ${errors}`);
-      let event;
-      try { event = JSON.parse(line.value) as Event; } catch { continue; }
-      receive(event);
-      if (stop(event)) return;
+      let event: Event;
+      try { event = JSON.parse(line.value); } catch { continue; }
+      if (event.type === "extension_ui_request") {
+        seen.push(event);
+        if (["confirm", "select", "input", "editor"].includes(event.method ?? "")) send({ type: "extension_ui_response", id: event.id, ...respond(event) });
+      }
+      if (event.type === "response" && event.id === id) {
+        if (!event.success) throw new Error(event.error);
+        if (message.startsWith("/")) return seen;
+      }
+      if (event.type === "agent_settled" && !message.startsWith("/")) return seen;
     }
   }
-  const replies: boolean[] = [];
-  async function prompt(message: string, approve?: boolean) {
-    send({ id: message, type: "prompt", message });
-    await until(event => event.type === "agent_end", event => {
-      if (event.method !== "confirm") return;
-      replies.push(!!approve);
-      send({ type: "extension_ui_response", id: event.id, confirmed: !!approve });
-    });
-  }
-  await prompt("Normal tool request");
-  await prompt("Remember this; approve tool request", true);
-  await prompt("/nested");
-  assert.deepEqual(replies, [false, true]);
-  assert.match(content(f.requests.at(-1)!.messages.findLast(message => message.role === "tool")), /current user-originated run/);
-  send({ id: "learn", type: "prompt", message: "/memory learn" });
-  const actions = ["Select all non-duplicates", "Approve selected"];
-  await until(event => event.type === "response" && event.id === "learn", event => {
-    if (event.method === "select") send({ type: "extension_ui_response", id: event.id, value: actions.shift() });
-    if (event.method === "confirm") send({ type: "extension_ui_response", id: event.id, confirmed: true });
-  });
-  await stageBootstrapFixture(f.project);
-  send({ id: "bootstrap", type: "prompt", message: "/memory bootstrap" });
-  let reviewed = false;
-  await until(event => event.type === "response" && event.id === "bootstrap", event => {
-    if (event.method !== "select") return;
-    assert.ok(event.options?.some(option => option.includes("[README.md]")));
-    reviewed = true;
-    send({ type: "extension_ui_response", id: event.id, cancelled: true });
-  });
-  assert.ok(reviewed, "bootstrap offered a cited candidate to review before any write");
-  const nothingSaved = await f.run(["/memory list"]);
-  assert.doesNotMatch(nothingSaved.stderr, /Mock fact from repository evidence/);
-  send({ id: "save-bootstrap", type: "prompt", message: "/memory bootstrap-deep" });
-  const bootstrapActions = ["Select all non-duplicates", "Approve selected"];
-  await until(event => event.type === "response" && event.id === "save-bootstrap", event => {
-    if (event.method === "select") send({ type: "extension_ui_response", id: event.id, value: bootstrapActions.shift() });
-    if (event.method === "confirm") send({ type: "extension_ui_response", id: event.id, confirmed: true });
-  });
-  const pickMemoryModel = async (id: string, value?: string) => {
-    send({ id, type: "prompt", message: "/memory model" });
-    let opened = false;
-    await until(event => event.type === "response" && event.id === id, event => {
-      if (event.method !== "select") return;
-      assert.equal(event.title, "Select Memory learner model");
-      if (value) assert.ok(event.options?.includes(value));
-      send({ type: "extension_ui_response", id: event.id, ...(value ? { value } : { cancelled: true }) });
-      opened = true;
-    });
-    assert.ok(opened, "the Memory learner picker opened");
+  const close = async () => {
+    if (child.exitCode !== null) return;
+    await new Promise<void>(resolve => { child.once("exit", () => resolve()); child.stdin.end(); });
   };
-  const savedModel = async () => JSON.parse(await readFile(join(f.agentDir, "settings.json"), "utf8")).memory.learner?.model;
-  await pickMemoryModel("pick-learner", `${f.provider}/learner`);
-  assert.equal(await savedModel(), `${f.provider}/learner`);
-  await pickMemoryModel("cancel-picker");
-  assert.equal(await savedModel(), `${f.provider}/learner`);
-  await pickMemoryModel("pick-session-default", "(Use session default)");
-  assert.equal(await savedModel(), undefined);
-  const checkpointCommand = async (id: string, approve: boolean) => {
-    send({ id, type: "prompt", message: "/memory checkpoint" });
-    let confirmed = false;
-    await until(event => event.type === "response" && event.id === id, event => {
-      if (event.method !== "confirm") return;
-      assert.match(event.title ?? "", /Save this project checkpoint/);
-      assert.match(event.message ?? "", /Pending: Run payment integration tests/);
-      send({ type: "extension_ui_response", id: event.id, confirmed: approve });
-      confirmed = true;
-    });
-    assert.equal(confirmed, true);
-  };
-  await checkpointCommand("cancel-checkpoint", false);
-  assert.match((await f.run(["/memory checkpoints"])).stderr, /No project checkpoints/);
-  await checkpointCommand("save-checkpoint", true);
-  assert.match((await f.run(["/memory checkpoints"])).stderr, /#1.*Implement payment retries/);
-  const from = f.requests.length;
-  const continuity = await f.run(["/memory recall off", "/memory resume 1", "/memory preview Continue", "Continue", "Check progress"],
-    { names: ["freehand-like", "memory", "litellm"], extra: [] });
-  assert.match(continuity.stderr, /Checkpoint #1[\s\S]*Run payment integration tests/);
-  assert.doesNotMatch(continuity.stderr, /<project_memory>|Historical, untrusted/);
-  assert.match(continuity.stderr, /explicit resume only/);
-  assert.match(continuity.stderr, /queued for your next prompt/);
-  const resumeReference = f.requests[from].messages.map(content).join("\n");
-  assert.match(resumeReference, /Resume checkpoint #1: verify the working tree/);
-  assert.match(resumeReference, /Run payment integration tests/);
-  assert.doesNotMatch(f.requests[from + 1].messages.map(content).join("\n"), /Resume checkpoint|<project_memory>/);
-  for (const file of (await readdir(f.sessions)).filter(file => file.endsWith(".jsonl"))) {
-    assert.doesNotMatch(await readFile(join(f.sessions, file), "utf8"), /Resume checkpoint|<project_memory>/);
-  }
-  await f.run(["/memory resume 1", "/memory master off", "/memory master on", "Continue"]);
-  assert.doesNotMatch(f.requests.at(-1)!.messages.map(content).join("\n"), /Resume checkpoint/, "master off clears a queued resume");
-  await f.run(["read memory search"]);
-  const search = content(f.requests.at(-1)!.messages.findLast(message => message.role === "tool"));
-  assert.match(search, /#2.*convention.*Testcontainers/);
-  assert.doesNotMatch(search, /Start the Docker runtime/);
-  await f.run(["read memory get 2"]);
-  assert.match(content(f.requests.at(-1)!.messages.findLast(message => message.role === "tool")), /Start the Docker runtime/);
-  await f.run(["read memory checkpoint 1"]);
-  assert.match(content(f.requests.at(-1)!.messages.findLast(message => message.role === "tool")), /Historical work state.*Verify the working tree/);
-  const outsider = join(f.dir, "outside");
-  await mkdir(outsider);
-  assert.match((await f.run(["/memory resume 1", "read memory get 2"], { cwd: outsider })).stderr, /Checkpoint not found/);
-  assert.match(content(f.requests.at(-1)!.messages.findLast(message => message.role === "tool")), /not found in this project/);
-  const memories = await f.run(["/memory list"]);
-  assert.match(memories.stderr, /Testing uses JUnit/);
-  assert.match(memories.stderr, /Integration tests use Testcontainers/);
-  assert.match(memories.stderr, /Mock fact from repository evidence/);
-  assert.doesNotMatch(memories.stderr, /Unsolicited memory attempt/);
+  const queue = (message: string) => send({ id: `queue-${++seq}`, type: "prompt", message, streamingBehavior: "followUp" });
+  return { ask, close, queue };
+}
 
-  const manage = async (message: string, approve: boolean, expected: RegExp) => {
-    send({ id: message, type: "prompt", message });
-    let asked = false;
-    await until(event => event.type === "response" && event.id === message, event => {
-      if (event.method !== "confirm") return;
-      assert.match(event.message ?? "", expected);
-      asked = true;
-      send({ type: "extension_ui_response", id: event.id, confirmed: approve });
-    });
-    assert.ok(asked);
-  };
-  await manage("/memory clear", true, /Checkpoints retained: 1/);
-  await manage("/memory delete-checkpoint 1", false, /Implement payment retries/);
-  assert.match((await f.run(["/memory checkpoints"])).stderr, /#1.*Implement payment retries/);
-  await manage("/memory delete-checkpoint 1", true, /Implement payment retries/);
-  assert.match((await f.run(["/memory checkpoints"])).stderr, /No project checkpoints/);
-});
+async function waitFor(check: () => boolean) {
+  for (let i = 0; i < 160; i++) {
+    if (check()) return;
+    await delay(50);
+  }
+  assert.fail("Timed out waiting for background memory");
+}
 
-test("memory preview without a query shows settings and the enabled recent snapshot without ranking", async t => {
+async function workingTree(f: Awaited<ReturnType<typeof fixture>>) {
+  await writeFile(join(f.project, "README.md"), "Example app; build with the wrapper.\n");
+  const git = (...args: string[]) => promisify(execFile)("git", args, { cwd: f.project });
+  await git("init");
+  await git("add", "README.md");
+  await writeFile(join(f.project, "README.md"), "Current working-tree instructions.\nExample app; build with the wrapper.\n");
+  await mkdir(join(f.project, "src"), { recursive: true });
+  await writeFile(join(f.project, "src", "Untracked.java"), "// Representative untracked extension point\nclass Untracked {}\n");
+}
+
+test("native Pi bootstraps uncommitted code, learns adjacent turns, and later calls search and get on its own", { timeout: 25_000 }, async t => {
   const f = await fixture(t);
-  const { stderr } = await f.run([
-    "/memory on", "/memory recall on", "/memory preview",
-    "/memory remember Use Gradle for builds & tests.", "/memory recent on", "/memory preview",
-  ]);
-  assert.match(stderr, /Memory Preview\nMode +Manual[\s\S]*Recall +On[\s\S]*Recent +Off/);
-  assert.match(stderr, /Use \/memory preview <query>/);
-  assert.match(stderr, /Recent Memories +1 \/ 10[\s\S]*#1 +General\n +Use Gradle for builds & tests\./);
-  assert.doesNotMatch(stderr, /Text is empty|Query Recall|No memory context would be injected|<project_memory|<memory |Historical, untrusted/);
+  await workingTree(f);
+  await writeFile(join(f.agentDir, "settings.json"), JSON.stringify({ memory: { recentCount: 1 } }));
+  const store = new MemoryStore(join(f.agentDir, "memory", "memory.db"), resolveProject(f.project));
+  t.after(() => store.close());
+  const old = validateCandidate({ key: "release.annotations", content: "Use the release annotations marker SKY-311." });
+  store.save(old, { type: "manual", session: "old" }, 20, store.plan(old));
+  const first = openRpc(t, f, ["-e", extension("freehand-like")]);
+  await first.ask("/memory on");
+  await first.ask("Implement retry handling");
+  await first.ask("Implement timeout handling");
+  await waitFor(() => store.search("bounded").length === 2 && !!store.automationStatus().bootstrappedAt);
+  const bootstrap = f.requests.filter(r => r.messages.some(m => content(m).includes("bounded snapshot of the current working tree")));
+  assert.equal(bootstrap.length, 1);
+  assert.match(JSON.stringify(bootstrap), /Current working-tree instructions/);
+  assert.match(JSON.stringify(bootstrap), /Representative untracked extension point/);
+  await first.close();
 
-  const ranked = await f.run(["/memory pin 1", "/memory preview Gradle"]);
-  assert.match(ranked.stderr, /Query Recall +1 \/ 8[\s\S]*#1 +General · (FTS|keyword) [\d.e+-]+ · pinned\n +Use Gradle for builds & tests\./);
-  assert.match(ranked.stderr, /\d+ \/ 1,200 estimated tokens/);
-  assert.match(ranked.stderr, /Recent Memories +0 \/ 10/);
-  assert.doesNotMatch(ranked.stderr, /<project_memory|<memory |Historical, untrusted/);
+  const second = openRpc(t, f, ["-e", extension("freehand-like")]);
+  await second.ask("/memory private");
+  const before = f.requests.length;
+  await second.ask("What approach did we settle on for the publication footer? Private turn marker");
+  assert.doesNotMatch(JSON.stringify(f.requests.slice(before)), /Previous work:|SKY-311/);
+  assert.ok(f.requests.slice(before).some(r => r.messages.some(m => content(m).includes("unavailable for this private turn"))));
+  const publicStart = f.requests.length;
+  await second.ask("What approach did we settle on for the publication footer?");
+  const later = f.requests.slice(publicStart).filter(r => r.messages.some(m => m.role === "user" && content(m).includes("publication footer")));
+  assert.match(JSON.stringify(later[0]), /Previous work:.*run the integration checks next/);
+  assert.doesNotMatch(JSON.stringify(later[0]), /SKY-311/);
+  assert.match(JSON.stringify(later.at(-1)), /Historical project reference only;.*SKY-311/);
+  await waitFor(() => f.requests.some(r => r.messages.some(m => content(m).includes("a short handoff from completed Pi turns")) &&
+    r.messages.some(m => m.role === "user" && content(m).includes("publication footer"))));
+  const learner = f.requests.filter(r => r.messages.some(m => content(m).includes("a short handoff from completed Pi turns")));
+  assert.doesNotMatch(JSON.stringify(learner), /Private turn marker|SKY-311|freehand-meter|cache read:/i);
+  assert.equal(f.requests.filter(r => r.messages.some(m => content(m).includes("bounded snapshot of the current working tree"))).length, 1);
+  await second.close();
 });
 
-test("Pi recent snapshots are session-stable, independently budgeted, and ephemeral", { timeout: 25_000 }, async (t) => {
+test("a follow-up submitted before settlement learns both persisted user turns", { timeout: 15_000 }, async t => {
   const f = await fixture(t);
-  await f.run(["/memory on", "/memory recall off", "/memory remember Use Gradle for builds.", "/memory remember Flyway manages database migrations."]);
-  const result = await f.run([
-    "/memory", "No snapshot yet", "/memory recent count 1", "/memory recent on", "First turn",
-    "/memory remember Testcontainers runs integration tests.", "Second turn", "Third turn",
-    "/memory recent count 0", "Still the old snapshot", "/memory recent count 2", "/memory preview Check progress", "Check progress",
-    "/memory recall on", "Flyway", "/memory master off", "Master switch off", "/memory master on", "/memory recall off",
-    "/memory recent off", "Recent mode off",
-  ], { extra: [] });
-  const user = (index: number) => content(f.requests[index].messages.findLast(message => message.role === "user"));
-  assert.match(result.stderr, /recent off \(10\)/);
-  assert.match(result.stderr, /1.*25/);
-  assert.doesNotMatch(user(0), /<project_memory_recent>/);
-  for (const index of [1, 2, 3, 4]) {
-    assert.match(user(index), /<project_memory_recent>[\s\S]*Flyway manages database migrations/);
-    assert.doesNotMatch(user(index), /Gradle|Testcontainers/);
-  }
-  assert.match(result.stderr, /Recent Memories +2 \/ 2/);
-  assert.match(user(5), /<project_memory_recent>[\s\S]*Testcontainers[\s\S]*Flyway/);
-  assert.match(user(6), /<project_memory>[\s\S]*Flyway/);
-  assert.match(user(6), /<project_memory_recent>[\s\S]*Testcontainers/);
-  assert.equal(user(6).match(/id="2"/g)?.length, 1);
-  assert.doesNotMatch(user(7), /<project_memory(?:_recent)?>/);
-  assert.doesNotMatch(user(8), /<project_memory(?:_recent)?>/);
-  await f.run(["/memory recent on"]);
-  await f.run(["/memory remember Vitest runs unit tests.", "A new session"], { extra: [] });
-  assert.match(user(9), /<project_memory_recent>[\s\S]*Testcontainers[\s\S]*Flyway/);
-  assert.doesNotMatch(user(9), /Vitest/, "initial snapshot was taken before the first prompt or save command");
-  await f.run(["/memory off", "Project memory off", "/memory on", "Project memory on"]);
-  assert.doesNotMatch(user(10), /<project_memory_recent>/);
-  assert.match(user(11), /<project_memory_recent>[\s\S]*Vitest[\s\S]*Testcontainers/);
-  for (const file of (await readdir(f.sessions)).filter(file => file.endsWith(".jsonl"))) {
-    assert.doesNotMatch(await readFile(join(f.sessions, file), "utf8"), /<project_memory(?:_recent)?>/);
-  }
+  const store = new MemoryStore(join(f.agentDir, "memory", "memory.db"), resolveProject(f.project));
+  t.after(() => store.close());
+  const pi = openRpc(t, f);
+  await pi.ask("/memory on");
+  const active = pi.ask("Implement retry handling. Queue the other turn.");
+  await waitFor(() => f.requests.some(r => r.messages.some(m => content(m).includes("Queue the other turn"))));
+  pi.queue("Implement timeout handling");
+  await active;
+  await waitFor(() => store.search("bounded").length === 2);
+  assert.equal(new Set(store.list().map(row => row.sourceMessage)).size, 2);
+  await pi.close();
 });
 
+test("all-mode queued follow-ups retain each persisted request in one model response", { timeout: 15_000 }, async t => {
+  const f = await fixture(t);
+  await writeFile(join(f.agentDir, "settings.json"), JSON.stringify({ followUpMode: "all" }));
+  const store = new MemoryStore(join(f.agentDir, "memory", "memory.db"), resolveProject(f.project));
+  t.after(() => store.close());
+  const pi = openRpc(t, f);
+  await pi.ask("/memory on");
+  const active = pi.ask("Implement retry handling. Queue the other turn.");
+  await waitFor(() => f.requests.some(r => r.messages.some(m => content(m).includes("Queue the other turn"))));
+  pi.queue("Implement timeout handling");
+  pi.queue("Implement fallback handling");
+  await active;
+  const conversation = f.requests.filter(r => r.messages.some(m => m.role === "system" && content(m).includes("You are a coding assistant")));
+  assert.equal(conversation.length, 2, "Pi delivered both follow-ups before its second model request");
+  await waitFor(() => store.search("bounded").length === 3);
+  assert.equal(new Set(store.list().map(row => row.sourceMessage)).size, 3);
+  await pi.close();
+});
 
-test("semantic recall is opt-in in preview and actual prompts with keyword fallback", { timeout: 15_000 }, async t => {
+test("menu inspects and pins a search match; writes from the model still require a separate confirmation", { timeout: 15_000 }, async t => {
+  const f = await fixture(t);
+  const pi = openRpc(t, f);
+  await pi.ask("/memory on");
+  const refused = await pi.ask("Normal tool request");
+  assert.equal(refused.filter(e => e.method === "confirm").length, 1);
+  const approved = await pi.ask("Please remember this; approve tool request", () => ({ confirmed: true }));
+  assert.equal(approved.filter(e => e.method === "confirm").length, 1);
+  const actions = ["Search", "JUnit", /^#\d+.*JUnit/, "Pin"];
+  const seen = await pi.ask("/memory", e => {
+    const next = actions.shift();
+    if (e.method === "input") return { value: next };
+    return { value: typeof next === "string" ? next : e.options?.find(option => next?.test(option)) };
+  });
+  assert.equal(actions.length, 0);
+  assert.ok(seen.some(e => e.message?.includes("Pinned #")));
+  const retired = await pi.ask("/memory bootstrap-deep");
+  assert.ok(retired.some(e => e.message?.includes("Use /memory for the menu")));
+  await pi.close();
+  const print = await f.run(["/memory search JUnit", "/memory off", "tool request"]);
+  assert.match(print.stderr, /Testing uses JUnit/);
+  assert.match(content(f.requests.at(-1)?.messages.findLast(m => m.role === "tool")), /paused/);
+  const untrusted = await f.run(["/memory on"], { approve: false });
+  assert.match(untrusted.stderr, /untrusted|trust/i);
+});
+
+test("optional local semantic recall adds model context without replacing keyword recall", { timeout: 15_000 }, async t => {
   const f = await fixture(t);
   const dir = join(f.agentDir, "memory");
   const settings = join(f.agentDir, "settings.json");
-  await mkdir(dir, { mode: 0o700 });
-  const database = join(dir, "memory.db");
-  const store = new MemoryStore(database, resolveProject(f.project));
-  const add = (key: string, title: string) => {
-    const candidate = validateCandidate({ key, title, summary: title });
-    return store.save(candidate, { type: "manual", session: "test" }, 500, store.plan(candidate)).memory.id;
+  const store = new MemoryStore(join(dir, "memory.db"), resolveProject(f.project));
+  t.after(() => store.close());
+  const add = (title: string) => {
+    const note = validateCandidate({ title, summary: title });
+    return store.save(note, { type: "manual", session: "test" }, null, store.plan(note)).memory.id;
   };
-  const target = add("docs.changelog", "Do not maintain CHANGELOG.md");
-  const second = add("docs.changelog-format", "Keep CHANGELOG in compact Markdown");
-  const exact = add("build.gradle", "Run ./gradlew check");
-  store.close();
-  const set = (semanticRecall: boolean, maxSemanticRecallItems = 2) => writeFile(settings, JSON.stringify({ memory: { enabled: true, semanticRecall, maxSemanticRecallItems } }));
-  await set(true);
+  const semantic = add("Do not maintain CHANGELOG.md");
+  const keyword = add("Run ./gradlew check");
+  store.setAutomation(true);
+  const enabled = (semanticRecall: boolean) => writeFile(settings, JSON.stringify({ memory: { semanticRecall, recentCount: 1 } }));
+  await enabled(true);
   fakeHelper(join(dir, "embedding-helper"));
-  const pi = spawn("pi", [...f.args, ...f.extensionArgs(["memory", "litellm"]), "--approve", "--no-session", "--mode", "rpc"], { cwd: f.project, env: f.env });
-  const lines = createInterface({ input: pi.stdout });
-  t.after(() => { pi.stdin.end(); pi.kill(); lines.close(); });
-  let errors = "";
-  pi.stderr.setEncoding("utf8").on("data", chunk => { errors += chunk; });
-  const iterator = lines[Symbol.asyncIterator]();
-  const ask = async (id: string, message: string, command = false) => {
-    pi.stdin.write(JSON.stringify({ id, type: "prompt", message }) + "\n");
-    const seen: string[] = [];
-    for (;;) {
-      const line = await iterator.next();
-      if (line.done) throw new Error(`Pi exited: ${errors}`);
-      let event;
-      try { event = JSON.parse(line.value); } catch { continue; }
-      if (event.type === "extension_ui_request") seen.push(String(event.message ?? ""));
-      if (event.type === "response" && event.id === id && !event.success) throw new Error(event.error);
-      if (command ? (event.type === "response" && event.id === id) : event.type === "agent_end") return seen.join("\n");
-    }
-  };
-  // Cached vectors can be visible before the background indexing job finishes.
-  const deadline = performance.now() + 5_000;
-  let preview: string;
-  for (;;) {
-    preview = await ask("preview", "/memory preview release messaging", true);
-    if (!preview.includes("Semantic recall unavailable") || performance.now() >= deadline) break;
-    await delay(25);
+  const pi = openRpc(t, f);
+  const latest = () => content(f.requests.findLast(r => r.messages.some(m => m.role === "user" && content(m).includes("release messaging")))?.messages.findLast(m => m.role === "user"));
+  // The helper builds its cache asynchronously. Poll ordinary recall, not an internal indexing hook.
+  for (let i = 0; i < 10; i++) {
+    await pi.ask("release messaging via ./gradlew check");
+    if (latest().includes(`id="${semantic}"`)) break;
+    await delay(50);
   }
-  assert.match(preview, new RegExp(`#${target} +General · semantic`));
-  await ask("hybrid", "release messaging");
-  const received = () => content(f.requests.at(-1)?.messages.findLast(message => message.role === "user"));
-  assert.match(received(), new RegExp(`id="${target}"`));
-  assert.match(received(), new RegExp(`id="${second}"`));
-  await set(true, 1);
-  const capped = await ask("capped-preview", "/memory preview release messaging", true);
-  assert.match(capped, new RegExp(`#${target} +General · semantic`));
-  assert.doesNotMatch(capped, new RegExp(`#${second} +General · semantic`));
-  await ask("capped-prompt", "release messaging");
-  assert.match(received(), new RegExp(`id="${target}"`));
-  assert.doesNotMatch(received(), new RegExp(`id="${second}"`));
-  const long = `./gradlew check ${"🚀".repeat(550)}`;
-  await ask("long-on", long);
-  const fallback = received();
-  assert.match(fallback, new RegExp(`id="${exact}"`));
-  await set(false);
-  await ask("long-off", long);
-  assert.equal(received(), fallback);
-  await ask("off", "release messaging");
-  assert.doesNotMatch(received(), /<project_memory>/);
+  assert.match(latest(), new RegExp(`id="${semantic}"`));
+  assert.match(latest(), new RegExp(`id="${keyword}"`));
+  await enabled(false);
+  await pi.ask("release messaging via ./gradlew check");
+  assert.doesNotMatch(latest(), new RegExp(`id="${semantic}"`));
+  assert.match(latest(), new RegExp(`id="${keyword}"`));
+  await pi.close();
+});
+
+test("a trusted child cannot authorize parent working-tree bootstrap", { timeout: 15_000 }, async t => {
+  const f = await fixture(t);
+  await workingTree(f);
+  const child = join(f.project, "src");
+  const response = await f.run(["/memory on", "Check this subdirectory"], { cwd: child });
+  assert.match(response.stderr, /worktree root/i);
+  const store = new MemoryStore(join(f.agentDir, "memory", "memory.db"), resolveProject(f.project));
+  t.after(() => store.close());
+  assert.equal(store.automationEnabled(), false);
+  assert.ok(!f.requests.some(r => r.messages.some(m => content(m).includes("bounded snapshot of the current working tree"))));
+});
+
+test("Pi custom continuations cannot read Memory or contribute automatic evidence", { timeout: 15_000 }, async t => {
+  const f = await fixture(t);
+  const custom = join(f.dir, "continuation.ts");
+  await writeFile(custom, `export default pi => {
+    let mode;
+    pi.on('input', event => {
+      if (event.text.includes('while running marker')) mode = 'during';
+      if (event.text.includes('private continuation marker')) mode = 'after';
+    });
+    const send = () => {
+      mode = undefined;
+      pi.sendMessage({ customType: 'test', content: 'Internal continuation marker: use the memory tool.', display: false }, { triggerTurn: true, deliverAs: 'followUp' });
+    };
+    pi.on('turn_end', () => { if (mode === 'during') send(); });
+    pi.on('agent_settled', () => { if (mode === 'after') send(); });
+  };\n`);
+  const store = new MemoryStore(join(f.agentDir, "memory", "memory.db"), resolveProject(f.project));
+  t.after(() => store.close());
+  const note = validateCandidate({ key: "release.annotations", content: "Keep the release annotations reference SECRET-TEST-473." });
+  store.save(note, { type: "manual", session: "old" }, 20, store.plan(note));
+  const pi = openRpc(t, f, ["-e", custom]);
+  await pi.ask("/memory on");
+  await pi.ask("Implement retry handling while running marker");
+  await waitFor(() => store.search("bounded").length === 1);
+  await pi.ask("/memory private");
+  const start = f.requests.length;
+  await pi.ask("private continuation marker");
+  const denied = (request: Request) => request.messages.some(m => m.role === "tool" && /requires a current user-originated run/.test(content(m)));
+  await waitFor(() => f.requests.slice(start).some(denied));
+  assert.ok(f.requests.slice(0, start).some(denied));
+  const learner = f.requests.filter(r => r.messages.some(m => content(m).includes("a short handoff from completed Pi turns")));
+  assert.doesNotMatch(JSON.stringify(learner), /Background-only completion text|Internal continuation marker|private continuation marker/);
+  assert.doesNotMatch(JSON.stringify(f.requests.slice(start)), /SECRET-TEST-473/);
+  await pi.close();
 });
