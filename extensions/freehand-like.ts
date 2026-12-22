@@ -49,6 +49,7 @@ import {
   planUndo,
   readEditBatches,
   serializeFreeHandSettings,
+  validateContextEdits,
   type FreeHandSettings,
   type QueuedEdit,
   type SessionEntryLike,
@@ -293,7 +294,8 @@ export default function (pi: ExtensionAPI) {
         "action=list returns entry ids with role, estimated tokens and a preview; narrow it with sort=size, role, type, minTokens and limit. " +
         "action=edit takes entries [{id, replacement?}]: a null (or omitted) replacement removes that entry from future context, a string replaces its text. " +
         "action=summarize takes ids and replaces them with a compact head+tail digest in the first entry and removes the rest. " +
-        "Both actions reject assistant messages containing tool calls, as well as tool result messages. " +
+        "Shorten a tool result with a string replacement; remove an assistant message with tool calls only together with every matching tool result, all with null replacements. " +
+        "Batches that break tool calls and results are rejected. " +
         "All edits apply from the next turn onward and are logged, so they can be undone.",
       exposure,
       parameters: Type.Object({
@@ -314,7 +316,7 @@ export default function (pi: ExtensionAPI) {
         limit: Type.Optional(Type.Number()),
       }),
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-        const sessionEntries = ctx.sessionManager.getEntries() as SessionEntryLike[];
+        const sessionEntries = ctx.sessionManager.getBranch() as SessionEntryLike[];
 
         if (params.action === "list") {
           return {
@@ -337,19 +339,6 @@ export default function (pi: ExtensionAPI) {
         const ids = params.action === "summarize" ? params.ids ?? [] : params.entries?.map(e => e.id) ?? [];
         const wanted = new Set(ids);
         const targets = sessionEntries.filter((entry) => entry.id && wanted.has(entry.id));
-        const protectedIds = targets.filter(({ message }) =>
-          message?.role === "toolResult" || (message?.role === "assistant" &&
-            Array.isArray(message.content) && message.content.some(part => part?.type === "toolCall")),
-        ).map(entry => entry.id);
-        if (protectedIds.length > 0) {
-          return {
-            content: [{
-              type: "text",
-              text: `No edits queued: protected tool messages cannot be edited or summarized: ${protectedIds.join(", ")}.`,
-            }],
-            details: {},
-          };
-        }
         if (params.action === "summarize") {
           if (ids.length === 0) {
             return {
@@ -364,8 +353,13 @@ export default function (pi: ExtensionAPI) {
             };
           }
           const digest = digestEntries(targets);
-          edits.push({ targetId: targets[0].id!, replacement: digest });
-          for (const entry of targets.slice(1)) edits.push({ targetId: entry.id!, replacement: null });
+          const proposed: QueuedEdit[] = [{ targetId: targets[0].id!, replacement: digest }];
+          for (const entry of targets.slice(1)) proposed.push({ targetId: entry.id!, replacement: null });
+          const check = validateContextEdits(sessionEntries, [...edits, ...proposed]);
+          if (!check.ok) {
+            return { content: [{ type: "text", text: `No edits queued: ${check.error}` }], details: {} };
+          }
+          edits.push(...proposed);
           return {
             content: [
               {
@@ -384,9 +378,15 @@ export default function (pi: ExtensionAPI) {
             details: {},
           };
         }
-        for (const e of params.entries ?? []) {
-          edits.push({ targetId: e.id, replacement: e.replacement ?? null });
+        const proposed: QueuedEdit[] = (params.entries ?? []).map(e => ({
+          targetId: e.id,
+          replacement: e.replacement ?? null,
+        }));
+        const check = validateContextEdits(sessionEntries, [...edits, ...proposed]);
+        if (!check.ok) {
+          return { content: [{ type: "text", text: `No edits queued: ${check.error}` }], details: {} };
         }
+        edits.push(...proposed);
         return {
           content: [
             {
@@ -457,6 +457,8 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("session_start", (_event, ctx) => {
+    // Pending edits belong to the previous session or branch.
+    edits.length = 0;
     // `.pi/settings.json` in the project can override the global toggle.
     settings = loadFreeHandSettings(ctx.cwd);
     hideTools = new Set(settings.hideTools);
@@ -481,6 +483,9 @@ export default function (pi: ExtensionAPI) {
     });
   });
 
+  pi.on("session_tree", () => {
+    edits.length = 0;
+  });
   pi.on("session_shutdown", () => {
     stopWatching();
   });
@@ -500,11 +505,11 @@ export default function (pi: ExtensionAPI) {
       } else if (arg === "off" || arg === "disable") {
         setEnabled(false, ctx);
       } else if (arg === "edits") {
-        const batches = readEditBatches(ctx.sessionManager.getEntries() as SessionEntryLike[]);
+        const batches = readEditBatches(ctx.sessionManager.getBranch() as SessionEntryLike[]);
         ctx.ui.notify(formatEditBatches(batches), "info");
         return;
       } else if (arg === "undo") {
-        const sessionEntries = ctx.sessionManager.getEntries() as SessionEntryLike[];
+        const sessionEntries = ctx.sessionManager.getBranch() as SessionEntryLike[];
         const plan = planUndo(readEditBatches(sessionEntries), sessionEntries);
         if (plan.kind === "none") {
           ctx.ui.notify("Nothing to undo: no context edit is pending.", "info");
@@ -515,6 +520,11 @@ export default function (pi: ExtensionAPI) {
             `Batch #${plan.batch + 1} cannot be restored: its entries and their original text are gone from the session.`,
             "warning",
           );
+          return;
+        }
+        const check = validateContextEdits(sessionEntries, [...edits, ...plan.edits]);
+        if (!check.ok) {
+          ctx.ui.notify(`Cannot restore batch #${plan.batch + 1}: ${check.error}`, "warning");
           return;
         }
         edits.push(...plan.edits);
@@ -567,7 +577,7 @@ export default function (pi: ExtensionAPI) {
     // Hidden audit trail so `/freehand edits` and `/freehand undo` can see it.
     // Undo restores are excluded here: they are marked with `undoOf` below, and
     // logging them would make the next undo a no-op.
-    const logged = decorateEditsForLog(applied, event.entries as SessionEntryLike[]);
+    const logged = decorateEditsForLog(applied, ctx.sessionManager.getBranch() as SessionEntryLike[]);
     if (logged.length > 0) {
       try {
         pi.appendEntry(CONTEXT_EDIT_LOG, { edits: logged });

@@ -9,7 +9,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
-type Message = { role: string; content?: string | { text?: string }[] };
+type Message = { role: string; content?: string | { text?: string }[]; tool_calls?: { id: string }[]; tool_call_id?: string };
 const textOf = (message: Message) => typeof message.content === 'string'
   ? message.content : message.content?.map(part => part.text ?? '').join('') ?? '';
 const isMeter = (message: Message) => textOf(message).startsWith('[harness] turn');
@@ -116,9 +116,9 @@ test('FreeHand keeps meters in place across tool turns, prompts and resume witho
   assert.ok(captured[4].every(message => !textOf(message).includes('/tokens')));
 });
 
-test('FreeHand rejects batches that edit or summarize tool messages without changing history', { timeout: 25_000 }, async (t) => {
+test('FreeHand shortens tool results and removes complete exchanges without breaking tool history', { timeout: 25_000 }, async (t) => {
   const calls = new Map<number, object>([[1, { action: 'list' }]]);
-  const { captured, run, sessionDir } = await fixture(t, calls);
+  const { captured, run, sessionDir, cliArgs, options } = await fixture(t, calls);
   await run([], 'run a tool');
   const [session] = (await readdir(sessionDir)).filter(file => file.endsWith('.jsonl'));
   const sessionPath = join(sessionDir, session);
@@ -126,22 +126,77 @@ test('FreeHand rejects batches that edit or summarize tool messages without chan
   const [call, answer] = entries.filter(entry => entry.message?.role === 'assistant');
   const result = entries.find(entry => entry.message?.role === 'toolResult');
   assert.ok(call && answer && result);
+  const originalResult = textOf(result.message);
+  const toolId = 'call_context_1';
+  const callMessage = (messages: Message[]) => messages.find(message => message.tool_calls?.some(c => c.id === toolId));
+  const resultMessage = (messages: Message[]) => messages.findLast(message => message.role === 'tool' && message.tool_call_id === toolId);
+  const lastTool = (messages: Message[]) => messages.findLast(message => message.role === 'tool');
+  const resumed = ['--session', sessionPath];
 
-  calls.set(3, { action: 'edit', entries: [{ id: answer.id }, { id: call.id }] });
-  calls.set(5, { action: 'edit', entries: [{ id: result.id, replacement: 'changed result' }] });
-  calls.set(7, { action: 'summarize', ids: [answer.id, call.id, result.id] });
-  calls.set(9, { action: 'edit', entries: [{ id: answer.id, replacement: 'edited answer' }] });
-  await run(['--session', sessionPath], 'remove the call', 'replace the result', 'summarize the exchange', 'edit the plain answer');
+  calls.set(3, { action: 'edit', entries: [{ id: result.id, replacement: 'short [omitted]' }] });
+  await run(resumed, 'shorten the result');
+  assert.match(textOf(lastTool(captured[3]) ?? { role: '' }), /Queued 1 context edit/);
 
-  for (const [requestIndex, protectedIds] of [[3, [call.id]], [5, [result.id]], [7, [call.id, result.id]]] as const) {
-    const rejection = captured[requestIndex].filter(message => message.role === 'tool').at(-1);
-    assert.ok(rejection);
-    assert.match(textOf(rejection), /protected tool messages/i);
-    for (const id of protectedIds) assert.ok(textOf(rejection).includes(id));
-    assert.deepEqual(captured[requestIndex].slice(0, captured[1].length), captured[1]);
-    assert.ok(captured[requestIndex].some(message => textOf(message) === 'answer 2'), 'reject the whole batch');
+  calls.set(5, { action: 'edit', entries: [{ id: call.id, replacement: null }] });
+  await run(resumed, 'remove only the call');
+  assert.equal(textOf(resultMessage(captured[4]) ?? { role: '' }), 'short [omitted]');
+  assert.ok(callMessage(captured[4]));
+  const rejection = lastTool(captured[5]);
+  assert.ok(rejection);
+  assert.match(textOf(rejection), /No edits queued/);
+  assert.ok(textOf(rejection).includes(result.id));
+
+  calls.set(7, { action: 'summarize', ids: [call.id] });
+  await run(resumed, 'summarize the tool call');
+  const summarizeRejection = lastTool(captured[7]);
+  assert.ok(summarizeRejection);
+  assert.match(textOf(summarizeRejection), /No edits queued/);
+  assert.ok(textOf(summarizeRejection).includes(call.id));
+  assert.ok(callMessage(captured[7]), 'partial edits must not change history');
+  assert.equal(textOf(resultMessage(captured[7]) ?? { role: '' }), 'short [omitted]');
+
+  calls.set(9, { action: 'edit', entries: [
+    { id: call.id, replacement: null },
+    { id: result.id, replacement: null },
+  ] });
+  await run(resumed, 'remove the complete exchange');
+  assert.match(textOf(lastTool(captured[9]) ?? { role: '' }), /Queued 2 context edit/);
+  await run(resumed, 'after removal');
+  assert.ok(!callMessage(captured[10]));
+  assert.ok(!resultMessage(captured[10]));
+  assert.ok(!captured[10].some(message => textOf(message).includes('short [omitted]')));
+
+  calls.set(12, { action: 'edit', entries: [{ id: result.id, replacement: 'resurrected' }] });
+  await run(resumed, 'try to resurrect the removed result');
+  const resurrectionRejection = lastTool(captured[12]);
+  assert.ok(resurrectionRejection);
+  assert.match(textOf(resurrectionRejection), /No edits queued/);
+  assert.ok(textOf(resurrectionRejection).includes(result.id));
+  assert.ok(!callMessage(captured[12]));
+
+  const rpc = spawn('pi', [...cliArgs.filter(argument => argument !== '-ns'), '--session', sessionPath, '--mode', 'rpc'], options);
+  const lines = createInterface({ input: rpc.stdout });
+  t.after(() => { lines.close(); rpc.kill(); });
+  const events = lines[Symbol.asyncIterator]();
+  const send = (message: string) => rpc.stdin.write(JSON.stringify({ type: 'prompt', message }) + '\n');
+  async function until(type: string, method?: string): Promise<{ message?: string }> {
+    for (;;) {
+      const next = await events.next();
+      assert.equal(next.done, false, `Pi ended before ${type}`);
+      const event = JSON.parse(next.value);
+      if (event.type === type && (method === undefined || event.method === method)) return event;
+    }
   }
-  assert.deepEqual(captured[9].slice(0, captured[1].length), captured[1]);
-  assert.ok(captured[9].some(message => textOf(message) === 'edited answer'));
-  assert.ok(!captured[9].some(message => textOf(message) === 'answer 2'));
+  send('/freehand undo');
+  const notice = await until('extension_ui_request', 'notify');
+  assert.match(notice.message ?? '', /Queued a restore/);
+  send('apply the undo');
+  await until('agent_end');
+  const closed = new Promise<void>(resolve => rpc.once('close', resolve));
+  rpc.stdin.end();
+  await closed;
+
+  await run(resumed, 'verify the restored exchange');
+  assert.ok(callMessage(captured[14]));
+  assert.equal(textOf(resultMessage(captured[14]) ?? { role: '' }), originalResult);
 });

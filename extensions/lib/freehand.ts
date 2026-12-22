@@ -8,7 +8,9 @@ export interface SessionEntryLike {
   id?: string;
   type?: string;
   customType?: string;
-  message?: { role?: string; content?: unknown };
+  message?: { role?: string; content?: unknown; toolCallId?: string };
+  targetId?: string;
+  replacement?: { content?: unknown } | null;
   content?: unknown;
   summary?: string;
   data?: unknown;
@@ -245,9 +247,10 @@ export function digestEntries(
   return headTailDigest(joined, options.headChars, options.tailChars);
 }
 
+export type ContextContent = string | unknown[];
 export interface QueuedEdit {
   targetId: string;
-  replacement: string | null;
+  replacement: ContextContent | null;
   /** Set on restore edits, so an undo is never logged as a new prunable batch. */
   undoOf?: number;
 }
@@ -255,7 +258,7 @@ export interface QueuedEdit {
 /** One applied prune batch, as stored in the session's `context_edit_log`. */
 export interface ContextEditBatch {
   index: number;
-  edits: Array<{ targetId: string; replacement: string | null; original?: string }>;
+  edits: Array<{ targetId: string; replacement: ContextContent | null; original?: string }>;
   undone: boolean;
 }
 
@@ -329,14 +332,110 @@ export function planUndo(
   const edits: QueuedEdit[] = [];
   for (const edit of batch.edits) {
     const source = sessionEntries.find((entry) => entry.id === edit.targetId);
-    const text = edit.original ?? (source ? entryText(source) : "");
-    if (!text) continue;
-    edits.push({ targetId: edit.targetId, replacement: text, undoOf: batch.index });
+    const sourceContent = source?.message?.content;
+    const replacement = source
+      ? (Array.isArray(sourceContent) ? sourceContent : entryText(source))
+      : edit.original;
+    if (replacement === undefined) continue;
+    edits.push({ targetId: edit.targetId, replacement, undoOf: batch.index });
   }
   if (edits.length === 0) return { kind: "empty", batch: batch.index };
   return { kind: "restore", batch: batch.index, edits, skipped: batch.edits.length - edits.length };
 }
 
+function toolCallIds(content: unknown): string[] {
+  if (!Array.isArray(content)) return [];
+  return content.flatMap((part) => {
+    const block = part as { type?: unknown; id?: unknown } | null;
+    return block?.type === "toolCall" && typeof block.id === "string" ? [block.id] : [];
+  });
+}
+export type ContextEditCheck = { ok: true } | { ok: false; error: string };
+/**
+ * Validate the net effect of applied, queued and proposed edits before Pi
+ * applies new ones. A tool result may be shortened, and an assistant message
+ * with tool calls can be removed only together with every matching result.
+ * Restores supply structured content, so an array can preserve original calls.
+ */
+export function validateContextEdits(
+  entries: readonly SessionEntryLike[],
+  edits: readonly Pick<QueuedEdit, "targetId" | "replacement">[],
+): ContextEditCheck {
+  const byId = new Map(entries.flatMap((entry) => entry.id ? [[entry.id, entry] as const] : []));
+  const callsByEntry = new Map<string, string[]>();
+  const ownerByCall = new Map<string, SessionEntryLike>();
+  const resultsByCall = new Map<string, SessionEntryLike[]>();
+  for (const entry of entries) {
+    if (entry.message?.role === "assistant") {
+      const calls = toolCallIds(entry.message.content);
+      if (calls.length > 0) {
+        callsByEntry.set(entry.id ?? "", calls);
+        for (const call of calls) ownerByCall.set(call, entry);
+      }
+    }
+    const callId = entry.message?.role === "toolResult" ? entry.message.toolCallId : undefined;
+    if (typeof callId === "string") {
+      resultsByCall.set(callId, [...(resultsByCall.get(callId) ?? []), entry]);
+    }
+  }
+  const final = new Map<string, ContextContent | null>();
+  for (const entry of entries) {
+    if (entry.type !== "context_edit" || typeof entry.targetId !== "string") continue;
+    if (entry.replacement === null) {
+      final.set(entry.targetId, null);
+    } else {
+      const content = entry.replacement?.content;
+      if (typeof content === "string" || Array.isArray(content)) final.set(entry.targetId, content);
+    }
+  }
+  for (const edit of edits) final.set(edit.targetId, edit.replacement);
+  const errors: string[] = [];
+  for (const [targetId, replacement] of final) {
+    const entry = byId.get(targetId);
+    if (!entry) continue;
+    const calls = callsByEntry.get(entry.id ?? targetId) ?? [];
+    if (calls.length > 0) {
+      if (typeof replacement === "string") {
+        errors.push(`assistant message ${targetId} contains tool calls; remove the complete exchange with null replacements instead of replacing its text`);
+        continue;
+      }
+      const preserved = new Set(Array.isArray(replacement) ? toolCallIds(replacement) : []);
+      for (const callId of preserved) {
+        if (!calls.includes(callId)) errors.push(`assistant message ${targetId} cannot introduce tool call ${callId}`);
+      }
+      for (const callId of calls) {
+        if (preserved.has(callId)) continue;
+        const results = resultsByCall.get(callId) ?? [];
+        if (results.length === 0) {
+          errors.push(`assistant message ${targetId} has an unfinished tool call ${callId}; it cannot be removed yet`);
+          continue;
+        }
+        for (const result of results) {
+          if (final.get(result.id ?? "") !== null) {
+            errors.push(`assistant message ${targetId} and all results of its tool calls must be removed together; include tool result ${result.id} with null replacement`);
+          }
+        }
+      }
+    }
+    if (entry.message?.role === "toolResult") {
+      const callId = entry.message.toolCallId;
+      const owner = typeof callId === "string" ? ownerByCall.get(callId) : undefined;
+      if (!owner?.id) {
+        errors.push(`tool result ${targetId} has no matching tool call in the session`);
+        continue;
+      }
+      const ownerCallPreserved = !final.has(owner.id)
+        ? true
+        : Array.isArray(final.get(owner.id)) && toolCallIds(final.get(owner.id)).includes(callId!);
+      if (replacement === null && ownerCallPreserved) {
+        errors.push(`tool result ${targetId} cannot be removed without also removing assistant message ${owner.id} containing its tool call`);
+      } else if (replacement !== null && !ownerCallPreserved) {
+        errors.push(`tool result ${targetId} must be removed together with assistant message ${owner.id} because its tool call is removed`);
+      }
+    }
+  }
+  return errors.length > 0 ? { ok: false, error: errors.join("; ") } : { ok: true };
+}
 /** Human-readable summary of the prunes applied so far. */
 export function formatEditBatches(batches: readonly ContextEditBatch[], limit = 5): string {
   if (batches.length === 0) return "No context edits yet.";

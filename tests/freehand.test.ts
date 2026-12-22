@@ -15,6 +15,7 @@ import {
   planUndo,
   readEditBatches,
   serializeFreeHandSettings,
+  validateContextEdits,
   type SessionEntryLike,
 } from '../extensions/lib/freehand.ts';
 
@@ -197,4 +198,125 @@ test('planUndo refuses to mark a batch undone when nothing can be restored', () 
   ]);
   assert.deepEqual(planUndo(batches, []), { kind: 'empty', batch: 0 });
   assert.deepEqual(planUndo([], []), { kind: 'none' });
+});
+
+
+const toolEntries: SessionEntryLike[] = [
+  { id: 'u1', type: 'message', message: { role: 'user', content: 'run checks' } },
+  { id: 'c1', type: 'message', message: { role: 'assistant', content: [
+    { type: 'text', text: 'running checks' },
+    { type: 'toolCall', id: 'call_a', name: 'bash', arguments: {} },
+  ] } },
+  { id: 'r1', type: 'message', message: { role: 'toolResult', toolCallId: 'call_a', content: [{ type: 'text', text: 'x'.repeat(2000) }] } },
+  { id: 'c2', type: 'message', message: { role: 'assistant', content: [
+    { type: 'toolCall', id: 'call_b', name: 'bash', arguments: {} },
+    { type: 'toolCall', id: 'call_c', name: 'bash', arguments: {} },
+  ] } },
+  { id: 'r2', type: 'message', message: { role: 'toolResult', toolCallId: 'call_b', content: 'first result' } },
+  { id: 'r3', type: 'message', message: { role: 'toolResult', toolCallId: 'call_c', content: 'second result' } },
+  { id: 'c3', type: 'message', message: { role: 'assistant', content: [
+    { type: 'toolCall', id: 'call_pending', name: 'bash', arguments: {} },
+  ] } },
+  { id: 'a1', type: 'message', message: { role: 'assistant', content: 'plain answer' } },
+];
+test('context edits allow shortening results and removing complete exchanges', () => {
+  assert.deepEqual(validateContextEdits(toolEntries, [{ targetId: 'r1', replacement: '[omitted]' }]), { ok: true });
+  assert.deepEqual(validateContextEdits(toolEntries, [
+    { targetId: 'c2', replacement: null },
+    { targetId: 'r2', replacement: null },
+    { targetId: 'r3', replacement: null },
+  ]), { ok: true });
+});
+test('context edits reject partial exchanges, replaced calls and unfinished calls', () => {
+  const rejected = [
+    { edits: [{ targetId: 'c1', replacement: null }], mentions: ['c1', 'r1'] },
+    { edits: [{ targetId: 'r1', replacement: null }], mentions: ['c1', 'r1'] },
+    { edits: [{ targetId: 'c2', replacement: null }, { targetId: 'r2', replacement: null }], mentions: ['c2', 'r3'] },
+    { edits: [
+      { targetId: 'c2', replacement: null },
+      { targetId: 'r2', replacement: null },
+      { targetId: 'r3', replacement: 'kept result' },
+    ], mentions: ['c2', 'r3'] },
+    { edits: [{ targetId: 'c1', replacement: 'replaced call' }], mentions: ['c1'] },
+    { edits: [{ targetId: 'c3', replacement: null }], mentions: ['c3', 'call_pending'] },
+  ];
+  for (const { edits, mentions } of rejected) {
+    const check = validateContextEdits(toolEntries, edits);
+    assert.equal(check.ok, false, JSON.stringify(edits));
+    assert.match(check.ok ? '' : check.error, /tool/i);
+    for (const mention of mentions) assert.ok((check.ok ? '' : check.error).includes(mention));
+  }
+});
+test('context edit validation uses the last replacement for each target', () => {
+  const valid = validateContextEdits(toolEntries, [
+    { targetId: 'r1', replacement: '[old]' },
+    { targetId: 'c1', replacement: null },
+    { targetId: 'r1', replacement: null },
+  ]);
+  assert.deepEqual(valid, { ok: true });
+  const invalid = validateContextEdits(toolEntries, [
+    { targetId: 'c1', replacement: null },
+    { targetId: 'r1', replacement: null },
+    { targetId: 'r1', replacement: '[kept]' },
+  ]);
+  assert.equal(invalid.ok, false);
+  assert.match(invalid.ok ? '' : invalid.error, /r1/);
+});
+
+
+test('undo restores structured tool exchanges without breaking their calls and results', () => {
+  const removed = [
+    { targetId: 'c1', replacement: null },
+    { targetId: 'r1', replacement: null },
+  ];
+  const persisted = JSON.parse(JSON.stringify(decorateEditsForLog(removed, toolEntries)));
+  const batches = readEditBatches([
+    { id: 'log', type: 'custom', customType: 'context_edit_log', data: { edits: persisted } },
+  ]);
+  const plan = planUndo(batches, toolEntries);
+  assert.equal(plan.kind, 'restore');
+  if (plan.kind !== 'restore') return;
+  assert.deepEqual(plan.edits.map(edit => edit.replacement), [
+    toolEntries[1].message?.content,
+    toolEntries[2].message?.content,
+  ]);
+  assert.deepEqual(validateContextEdits(toolEntries, plan.edits), { ok: true });
+});
+
+
+test('context edit validation respects exchanges already removed by earlier turns', () => {
+  const afterRemoval = [
+    ...toolEntries,
+    { id: 'e1', type: 'context_edit' as const, targetId: 'c1', replacement: null },
+    { id: 'e2', type: 'context_edit' as const, targetId: 'r1', replacement: null },
+  ];
+  const resurrect = validateContextEdits(afterRemoval, [{ targetId: 'r1', replacement: '[summary]' }]);
+  assert.equal(resurrect.ok, false);
+  assert.match(resurrect.ok ? '' : resurrect.error, /r1/);
+  assert.deepEqual(validateContextEdits(afterRemoval, [{ targetId: 'a1', replacement: '[summary]' }]), { ok: true });
+  assert.deepEqual(validateContextEdits(afterRemoval, [
+    { targetId: 'c1', replacement: toolEntries[1].message!.content },
+    { targetId: 'r1', replacement: toolEntries[2].message!.content },
+  ]), { ok: true });
+});
+
+
+test('undo restores entries whose original tool result was empty', () => {
+  const emptyResult = toolEntries.map(entry => entry.id === 'r1'
+    ? { ...entry, message: { ...entry.message, content: '' } }
+    : entry);
+  const batches = readEditBatches([
+    { id: 'log', type: 'custom', customType: 'context_edit_log', data: {
+      edits: decorateEditsForLog([
+        { targetId: 'c1', replacement: null },
+        { targetId: 'r1', replacement: null },
+      ], emptyResult),
+    } },
+  ]);
+  const plan = planUndo(batches, emptyResult);
+  assert.equal(plan.kind, 'restore');
+  if (plan.kind !== 'restore') return;
+  assert.equal(plan.edits.length, 2);
+  assert.equal(plan.skipped, 0);
+  assert.deepEqual(validateContextEdits(emptyResult, plan.edits), { ok: true });
 });
