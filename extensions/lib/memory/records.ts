@@ -28,6 +28,7 @@ export interface Source {
   type: "manual" | "learn" | "automatic" | "import";
   session: string;
   message?: string;
+  evidenceAt?: number;
 }
 
 export interface Memory extends Omit<Candidate, keyof Observation>, Observation {
@@ -38,6 +39,7 @@ export interface Memory extends Omit<Candidate, keyof Observation>, Observation 
   sourceType: Source["type"];
   sourceSession: string;
   sourceMessage: string | null;
+  evidenceAt: number | null;
   createdAt: string;
   updatedAt: string;
   confirmedAt: string | null;

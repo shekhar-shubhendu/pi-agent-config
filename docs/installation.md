@@ -68,8 +68,8 @@ npx github:shekhar-shubhendu/pi-agent-config memory
 ```
 
 - Install Gitleaks, trust the project and run `/memory on`.
-- After working, run `/memory checkpoint`. Approve the draft and check `/memory checkpoints`.
-- Next session, use `/memory resume`. Undo: `/memory off` stops recall. Use `/memory delete-checkpoint <id>` to remove a snapshot.
+- Work normally. Memory learns from current files and completed turns in the background.
+- In a new session the model receives a short handoff and can look up prior decisions. `/memory` shows status and controls; `/memory off` pauses learning and recall.
 
 ### Choose a model through a gateway
 
@@ -86,7 +86,8 @@ npx github:shekhar-shubhendu/pi-agent-config litellm
 | Location | Stores |
 | --- | --- |
 | `~/.pi/agent/settings.json` | Global extension selection and runtime preferences: `freehand`, `gitleaks`, `litellm.model`, `reviewer`, `advisor`, and `memory`, plus Pi's default model selection |
-| `.pi/settings.json` | Project-local package selection and settings such as the FreeHand override, compaction, and Memory enablement |
+| `.pi/settings.json` | Project-local package selection and settings such as the FreeHand override and compaction |
+| `~/.pi/agent/memory/memory.db` | Per-project Memory consent and stored observations |
 | `~/.pi/agent/litellm.json` | Gateway URL, API-key variable name, catalog path, and optional routing settings |
 | `~/.pi/agent/litellm-models.json` | Cached gateway model catalog |
 
@@ -97,7 +98,7 @@ npx github:shekhar-shubhendu/pi-agent-config litellm
 
 1. Close Pi sessions. Back up `settings.json`, project overrides and the entire `memory/` directory, including any SQLite sidecar files. Keep backups private.
 2. For an unpinned Git install, run `pi update git:github.com/shekhar-shubhendu/pi-agent-config`. Use the source shown by `pi list` if it differs.
-3. Restart Pi and check the status of the extensions you use. For Memory, run `/memory stats`.
+3. Restart Pi and check the status of the extensions you use. For Memory, open `/memory`.
 
 To pin a fresh full install, replace `<commit>` with a Git commit you have reviewed:
 

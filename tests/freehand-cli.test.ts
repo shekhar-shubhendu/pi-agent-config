@@ -1,8 +1,8 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -14,7 +14,7 @@ const textOf = (message: Message) => typeof message.content === 'string'
   ? message.content : message.content?.map(part => part.text ?? '').join('') ?? '';
 const isMeter = (message: Message) => textOf(message).startsWith('[harness] turn');
 
-test('FreeHand keeps meters in place across tool turns, prompts and resume without hiding the print answer', { timeout: 25_000 }, async (t) => {
+async function fixture(t: TestContext, calls: ReadonlyMap<number, object>) {
   const dir = await mkdtemp(join(tmpdir(), 'pi-freehand-meter-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const captured: Message[][] = [];
@@ -24,12 +24,12 @@ test('FreeHand keeps meters in place across tool turns, prompts and resume witho
     for await (const chunk of req) raw += chunk;
     const { messages } = JSON.parse(raw) as { messages: Message[] };
     captured.push(messages);
-    const callTool = captured.length === 1;
-    const choice = callTool ? {
+    const args = calls.get(captured.length);
+    const choice = args ? {
       index: 0,
       delta: { role: 'assistant', tool_calls: [{
-        index: 0, id: 'call_list', type: 'function',
-        function: { name: 'context', arguments: JSON.stringify({ action: 'list' }) },
+        index: 0, id: `call_context_${captured.length}`, type: 'function',
+        function: { name: 'context', arguments: JSON.stringify(args) },
       }] },
       finish_reason: 'tool_calls',
     } : {
@@ -66,6 +66,11 @@ test('FreeHand keeps meters in place across tool turns, prompts and resume witho
     pending.child.stdin?.end();
     return pending;
   }
+  return { captured, run, sessionDir, cliArgs, options };
+}
+
+test('FreeHand keeps meters in place across tool turns, prompts and resume without hiding the print answer', { timeout: 25_000 }, async (t) => {
+  const { captured, run, sessionDir, cliArgs, options } = await fixture(t, new Map([[1, { action: 'list' }]]));
   assert.equal((await run([], 'first prompt', 'second prompt')).stdout.trim(), 'answer 3');
   const sessions = (await readdir(sessionDir)).filter(file => file.endsWith('.jsonl'));
   assert.equal(sessions.length, 1, 'expected a persisted session');
@@ -109,4 +114,34 @@ test('FreeHand keeps meters in place across tool turns, prompts and resume witho
   assert.match(report, /Tool definitions +[0-9,]+ +[1-9][0-9,]*/);
   assert.equal(captured.length, 5);
   assert.ok(captured[4].every(message => !textOf(message).includes('/tokens')));
+});
+
+test('FreeHand rejects batches that edit or summarize tool messages without changing history', { timeout: 25_000 }, async (t) => {
+  const calls = new Map<number, object>([[1, { action: 'list' }]]);
+  const { captured, run, sessionDir } = await fixture(t, calls);
+  await run([], 'run a tool');
+  const [session] = (await readdir(sessionDir)).filter(file => file.endsWith('.jsonl'));
+  const sessionPath = join(sessionDir, session);
+  const entries = (await readFile(sessionPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  const [call, answer] = entries.filter(entry => entry.message?.role === 'assistant');
+  const result = entries.find(entry => entry.message?.role === 'toolResult');
+  assert.ok(call && answer && result);
+
+  calls.set(3, { action: 'edit', entries: [{ id: answer.id }, { id: call.id }] });
+  calls.set(5, { action: 'edit', entries: [{ id: result.id, replacement: 'changed result' }] });
+  calls.set(7, { action: 'summarize', ids: [answer.id, call.id, result.id] });
+  calls.set(9, { action: 'edit', entries: [{ id: answer.id, replacement: 'edited answer' }] });
+  await run(['--session', sessionPath], 'remove the call', 'replace the result', 'summarize the exchange', 'edit the plain answer');
+
+  for (const [requestIndex, protectedIds] of [[3, [call.id]], [5, [result.id]], [7, [call.id, result.id]]] as const) {
+    const rejection = captured[requestIndex].filter(message => message.role === 'tool').at(-1);
+    assert.ok(rejection);
+    assert.match(textOf(rejection), /protected tool messages/i);
+    for (const id of protectedIds) assert.ok(textOf(rejection).includes(id));
+    assert.deepEqual(captured[requestIndex].slice(0, captured[1].length), captured[1]);
+    assert.ok(captured[requestIndex].some(message => textOf(message) === 'answer 2'), 'reject the whole batch');
+  }
+  assert.deepEqual(captured[9].slice(0, captured[1].length), captured[1]);
+  assert.ok(captured[9].some(message => textOf(message) === 'edited answer'));
+  assert.ok(!captured[9].some(message => textOf(message) === 'answer 2'));
 });

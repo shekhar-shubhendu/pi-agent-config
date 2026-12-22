@@ -31,20 +31,18 @@ bytes.writeFloatLE(1);
 const model = "test-model";
 
 test("semantic recall is a global-only opt-in", () => {
-  assert.equal(parseMemorySettings().global.semanticRecall, false);
-  assert.equal(parseMemorySettings({ semanticRecall: true }).global.semanticRecall, true);
+  assert.equal(parseMemorySettings().semanticRecall, false);
+  assert.equal(parseMemorySettings({ semanticRecall: true }).semanticRecall, true);
   assert.throws(() => parseMemorySettings({ semanticRecall: 1 }), /boolean/);
-  assert.throws(() => parseMemorySettings({}, { semanticRecall: true }), /Unknown/);
 });
 
 test("the global semantic item cap defaults to two and validates its range", () => {
-  assert.equal(parseMemorySettings().global.maxSemanticRecallItems, 2);
-  assert.equal(parseMemorySettings({ maxSemanticRecallItems: 1 }).global.maxSemanticRecallItems, 1);
-  assert.equal(parseMemorySettings({ maxSemanticRecallItems: 25 }).global.maxSemanticRecallItems, 25);
+  assert.equal(parseMemorySettings().maxSemanticRecallItems, 2);
+  assert.equal(parseMemorySettings({ maxSemanticRecallItems: 1 }).maxSemanticRecallItems, 1);
+  assert.equal(parseMemorySettings({ maxSemanticRecallItems: 25 }).maxSemanticRecallItems, 25);
   for (const invalid of [0, 26, 1.5, "1"]) {
     assert.throws(() => parseMemorySettings({ maxSemanticRecallItems: invalid }), /integer from 1 to 25/);
   }
-  assert.throws(() => parseMemorySettings({}, { maxSemanticRecallItems: 1 }), /Unknown/);
 });
 
 test("semantic cache scopes reads, rejects stale writes and removes deleted vectors", t => {
@@ -77,16 +75,16 @@ test("hybrid recall preserves lexical priority, dedupe, and selection budgets", 
   const third = save(store, "release.cdn", "Static assets");
   const hits = [notes, exact, notes, other, third].map(row => ({ row, revision: row.revision, similarity: 0.9 }));
   assert.deepEqual(recallSelection(store, "where is the history announced", MEMORY_DEFAULTS).selected, []);
-  const hybrid = recallSelection(store, "./gradlew check", MEMORY_DEFAULTS, undefined, hits);
+  const hybrid = recallSelection(store, "./gradlew check", MEMORY_DEFAULTS, hits);
   assert.deepEqual(hybrid.selected.map(row => row.id), [exact.id, notes.id, other.id]);
   assert.deepEqual([...hybrid.semanticRanks.keys()], [notes.id, other.id]);
-  const lower = recallSelection(store, "./gradlew check", { ...MEMORY_DEFAULTS, maxSemanticRecallItems: 1 }, undefined, hits);
+  const lower = recallSelection(store, "./gradlew check", { ...MEMORY_DEFAULTS, maxSemanticRecallItems: 1 }, hits);
   assert.deepEqual(lower.selected.map(row => row.id), [exact.id, notes.id]);
-  const higher = recallSelection(store, "./gradlew check", { ...MEMORY_DEFAULTS, maxSemanticRecallItems: 3 }, undefined, hits);
+  const higher = recallSelection(store, "./gradlew check", { ...MEMORY_DEFAULTS, maxSemanticRecallItems: 3 }, hits);
   assert.deepEqual(higher.selected.map(row => row.id), [exact.id, notes.id, other.id, third.id]);
-  const one = recallSelection(store, "./gradlew check", { ...MEMORY_DEFAULTS, maxRecallItems: 1 }, undefined, hits);
+  const one = recallSelection(store, "./gradlew check", { ...MEMORY_DEFAULTS, maxRecallItems: 1 }, hits);
   assert.deepEqual(one.selected.map(row => row.id), [exact.id]);
-  assert.equal(recallSelection(store, "./gradlew check", MEMORY_DEFAULTS, undefined, []).text,
+  assert.equal(recallSelection(store, "./gradlew check", MEMORY_DEFAULTS, []).text,
     recallSelection(store, "./gradlew check", MEMORY_DEFAULTS).text);
 });
 

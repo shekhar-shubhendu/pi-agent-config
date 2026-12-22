@@ -11,9 +11,9 @@
 | Review launch | Reviewer model receives the target, instructions and files or tool output it inspects | Child runs without session persistence; findings return to parent |
 | Advisor (opt-in) | Advisor model gets request, tool digest and assistant output on eligible turns | Notes and usage in parent session |
 | Image URL in submitted input | Image host receives a request including path and query; resulting image goes to the chat model | Editor placeholders in memory; submitted images in chat |
-| Memory saves, searches and recall | Local SQLite; recalled content can enter chat context | Observations and checkpoints persist until deleted; exports are separate |
+| Memory saves, searches and recall | Local SQLite; recalled content can enter chat context | Observations and latest handoff persist across sessions |
 | Semantic recall (opt-in) | Local Granite process receives saved titles and summaries, and preview or automatic recall queries. Model setup downloads artifacts separately. | Embeddings persist in the local Memory database. |
-| Memory learning, checkpoint drafting or bootstrap | Learner model gets scanned session excerpts or Git index excerpts (deep mode also sends eligible paths) | Approved results in SQLite; automatic capture can save new facts when enabled |
+| Memory capture and working-tree bootstrap | Configured learner receives bounded, secret-scanned session or current-file excerpts after project opt-in | Screened pending turn evidence, observations and latest handoff in local SQLite |
 
 ## Before you share project data
 

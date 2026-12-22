@@ -1,11 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { statSync, chmodSync, closeSync, lstatSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { compactText, duplicateSignature, keywords, normalizeContent, observation, type Candidate, type Memory, type ObservationType, type Source } from "./records.ts";
-import type { Checkpoint, CheckpointDraft } from "./checkpoints.ts";
 import type { Project } from "./project.ts";
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 5;
 const INITIAL_SCHEMA = `
   CREATE TABLE projects (
     id TEXT PRIMARY KEY NOT NULL, root TEXT NOT NULL UNIQUE,
@@ -68,10 +68,40 @@ const OBSERVATION_SCHEMA = `
   CREATE INDEX checkpoints_project ON checkpoints(project_id, id DESC);
 `;
 
+const AUTOMATION_SCHEMA = `
+  CREATE TABLE memory_automation (
+    project_id TEXT PRIMARY KEY NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    lease TEXT, lease_until INTEGER NOT NULL DEFAULT 0,
+    turn_failures INTEGER NOT NULL DEFAULT 0, turn_retry_at INTEGER NOT NULL DEFAULT 0,
+    bootstrap_failures INTEGER NOT NULL DEFAULT 0, bootstrap_retry_at INTEGER NOT NULL DEFAULT 0,
+    fingerprint TEXT, bootstrapped_at TEXT, captured_at TEXT,
+    handoff TEXT, handoff_session TEXT, admission_warning TEXT
+  ) STRICT;
+  CREATE TABLE memory_turns (
+    id INTEGER PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    session TEXT NOT NULL, entry TEXT NOT NULL, body TEXT,
+    UNIQUE(project_id, session, entry)
+  ) STRICT;
+  CREATE INDEX memory_turns_pending ON memory_turns(project_id, id) WHERE body IS NOT NULL;
+`;
+
+const AUTOMATION_EVIDENCE_SCHEMA = `
+  ALTER TABLE memories ADD COLUMN evidence_at INTEGER;
+  ALTER TABLE memory_turns ADD COLUMN evidence_at INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE memory_automation ADD COLUMN refresh INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE memory_automation ADD COLUMN handoff_at INTEGER NOT NULL DEFAULT 0;
+  CREATE TABLE memory_forgotten_keys (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    key TEXT NOT NULL, forgotten_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, key)
+  ) STRICT;
+`;
 const COMPACT = `m.id, m.key, m.observation_type AS type, m.title, m.summary, m.pinned, m.updated_at AS updatedAt`;
 const FIELDS = `${COMPACT}, m.category, m.content, m.importance, m.facts, m.tags, m.related_files AS relatedFiles,
   m.archived_into AS archivedInto, m.source_type AS sourceType, m.source_session AS sourceSession, m.source_message AS sourceMessage,
-  m.created_at AS createdAt, m.expires_at AS expiresAt, m.confirmed_at AS confirmedAt, m.revision`;
+  m.created_at AS createdAt, m.expires_at AS expiresAt, m.confirmed_at AS confirmedAt, m.evidence_at AS evidenceAt, m.revision`;
 
 type SnapshotEntry = Pick<Memory, "id" | "revision">;
 export type IndexMemory = Pick<Memory, "id" | "key" | "type" | "title" | "summary" | "pinned" | "updatedAt"> & { rank?: number };
@@ -174,6 +204,8 @@ function initialize(db: DatabaseSync): boolean {
         }
       }
     }
+    if (version < 4) db.exec(AUTOMATION_SCHEMA);
+    if (version < 5) db.exec(AUTOMATION_EVIDENCE_SCHEMA);
     if (fts && !hasHooks()) db.exec(`DROP TABLE IF EXISTS memory_fts; ${FTS_SCHEMA}`);
     // SQLite without FTS5 cannot drop a virtual table. Disable its hooks;
     // reopening under FTS5 will rebuild the stale (possibly v2) table.
@@ -185,9 +217,21 @@ function initialize(db: DatabaseSync): boolean {
 
 export type ArchiveProposal = { canonical: Memory; redundant: Memory };
 
-export type LearningProgress = { session: string; entry: string };
 
-export type Plan = { kind: "new" } | { kind: "duplicate" | "update"; existing: Memory };
+export type Plan = { kind: "new" } | { kind: "duplicate"; existing: Memory } | { kind: "update"; existing: Memory };
+
+export type TurnEvidence = { role: string; text: string }[];
+export type CaptureTurn = { id: number; session: string; entry: string; body: string; evidenceAt: number };
+export type AutomationLease = { token: string; kind: "bootstrap" | "turns"; turns: CaptureTurn[]; refresh: number };
+type AutomationStatus = {
+  enabled: number; pending: number; refresh: number; fingerprint: string | null; bootstrappedAt: string | null; capturedAt: string | null;
+  handoff: string | null; handoffSession: string | null; turnFailures: number; bootstrapFailures: number; admissionWarning: string | null;
+};
+type AutomationOutput = { observations: { candidate: Candidate; source: Source }[]; handoff?: string; fingerprint?: string; malformedTurnIds?: number[] };
+
+function canUpdateAutomatic(existing: Memory, candidate: Candidate) {
+  return existing.key === candidate.key && existing.sourceType === "automatic" && !existing.confirmedAt && !existing.pinned && !existing.archivedInto;
+}
 
 export class MemoryStore {
   private db: DatabaseSync;
@@ -213,6 +257,134 @@ export class MemoryStore {
   }
 
   close() { this.db.close(); }
+
+  automationEnabled() {
+    return this.db.prepare("SELECT enabled FROM memory_automation WHERE project_id = ?").get(this.project.id)?.enabled === 1;
+  }
+
+  automationStatus(): AutomationStatus {
+    return this.db.prepare(`SELECT enabled, refresh, fingerprint, bootstrapped_at AS bootstrappedAt,
+      captured_at AS capturedAt, handoff, handoff_session AS handoffSession, turn_failures AS turnFailures,
+      bootstrap_failures AS bootstrapFailures, admission_warning AS admissionWarning,
+      (SELECT count(*) FROM memory_turns WHERE project_id = ? AND body IS NOT NULL) AS pending
+      FROM memory_automation WHERE project_id = ?`).get(this.project.id, this.project.id) as AutomationStatus | undefined ?? {
+      enabled: 0, pending: 0, refresh: 0, fingerprint: null, bootstrappedAt: null, capturedAt: null, handoff: null, handoffSession: null,
+      turnFailures: 0, bootstrapFailures: 0, admissionWarning: null,
+    };
+  }
+
+  setAutomation(enabled: boolean) {
+    transaction(this.db, () => {
+      this.registerProject(now());
+      this.db.prepare(`INSERT INTO memory_automation(project_id, enabled) VALUES (?, ?)
+        ON CONFLICT(project_id) DO UPDATE SET enabled = excluded.enabled, lease = NULL, lease_until = 0
+        WHERE enabled != excluded.enabled`).run(this.project.id, Number(enabled));
+    });
+  }
+
+  requestRefresh() {
+    this.db.prepare(`UPDATE memory_automation SET refresh = refresh + 1, turn_retry_at = 0, bootstrap_retry_at = 0,
+      turn_failures = 0, bootstrap_failures = 0 WHERE project_id = ? AND enabled = 1`).run(this.project.id);
+  }
+
+  captureWarning(message: string | null) {
+    this.db.prepare("UPDATE memory_automation SET admission_warning = ? WHERE project_id = ? AND enabled = 1").run(message, this.project.id);
+  }
+
+  enqueueTurn(session: string, entry: string, messages: TurnEvidence, evidenceAt = Date.now()) {
+    const body = JSON.stringify(messages);
+    if (Buffer.byteLength(body) > 16_384) throw new Error("Memory turn exceeds the capture limit.");
+    return transaction(this.db, () => {
+      if (!this.automationEnabled()) return "paused" as const;
+      if (this.db.prepare("SELECT 1 FROM memory_turns WHERE project_id = ? AND session = ? AND entry = ?").get(this.project.id, session, entry)) return "duplicate" as const;
+      if (this.automationStatus().pending >= 64) return "full" as const;
+      this.db.prepare("INSERT INTO memory_turns(project_id, session, entry, body, evidence_at) VALUES (?, ?, ?, ?, ?)").run(this.project.id, session, entry, body, evidenceAt);
+      this.captureWarning(null);
+      return "queued" as const;
+    });
+  }
+
+  claimAutomation(kind: AutomationLease["kind"], time: number, leaseMs: number): AutomationLease | undefined {
+    const base = kind === "turns" ? "turn" : "bootstrap";
+    return transaction(this.db, () => {
+      const token = randomUUID();
+      const turns = kind === "turns" ? this.db.prepare(`SELECT id, session, entry, body, evidence_at FROM memory_turns
+        WHERE project_id = ? AND body IS NOT NULL ORDER BY id LIMIT 2`).all(this.project.id).map(row => ({
+        id: Number(row.id), session: String(row.session), entry: String(row.entry), body: String(row.body), evidenceAt: Number(row.evidence_at),
+      })) : [];
+      if (kind === "turns" && !turns.length) return;
+      const changed = this.db.prepare(`UPDATE memory_automation SET lease = ?, lease_until = ?
+        WHERE project_id = ? AND enabled = 1 AND lease_until <= ? AND ${base}_retry_at <= ? AND ${base}_failures < 4`).run(token, time + leaseMs, this.project.id, time, time);
+      if (changed.changes) return { token, kind, turns, refresh: kind === "bootstrap" ? this.automationStatus().refresh : 0 };
+    });
+  }
+
+  ownsAutomation(lease: AutomationLease, time: number) {
+    return !!this.db.prepare("SELECT 1 FROM memory_automation WHERE project_id = ? AND lease = ? AND lease_until > ? AND enabled = 1")
+      .get(this.project.id, lease.token, time);
+  }
+
+  releaseAutomation(lease: AutomationLease) {
+    this.db.prepare("UPDATE memory_automation SET lease = NULL, lease_until = 0 WHERE project_id = ? AND lease = ?").run(this.project.id, lease.token);
+  }
+
+  failAutomation(lease: AutomationLease, time: number) {
+    const base = lease.kind === "turns" ? "turn" : "bootstrap";
+    this.db.prepare(`UPDATE memory_automation SET lease = NULL, lease_until = 0,
+      ${base}_retry_at = ? + min(300000, 5000 * (1 << min(6, ${base}_failures))), ${base}_failures = ${base}_failures + 1
+      WHERE project_id = ? AND lease = ? AND enabled = 1`).run(time, this.project.id, lease.token);
+  }
+
+  completeAutomation(lease: AutomationLease, output: AutomationOutput, max: number | null, time: number) {
+    return transaction(this.db, () => {
+      if (!this.ownsAutomation(lease, time)) return false;
+      const date = new Date(time).toISOString();
+      let count = max === null ? 0 : this.count();
+      const forgotten = this.db.prepare("SELECT forgotten_at FROM memory_forgotten_keys WHERE project_id = ? AND key = ?");
+      // Resolve known identities before considering new keys with equivalent
+      // content. A new alias must not preempt a supported update.
+      const hasKey = this.db.prepare("SELECT 1 FROM memories WHERE project_id = ? AND key = ?");
+      const existing = [], additions = [];
+      for (const proposal of output.observations) {
+        (hasKey.get(this.project.id, proposal.candidate.key) ? existing : additions).push(proposal);
+      }
+      for (const { candidate, source } of [...existing, ...additions]) {
+        const evidenceAt = source.evidenceAt ?? time;
+        if (evidenceAt <= Number(forgotten.get(this.project.id, candidate.key)?.forgotten_at ?? -1)) continue;
+        const plan = this.plan(candidate);
+        if (plan.kind !== "new") {
+          const existing = plan.existing;
+          if (!canUpdateAutomatic(existing, candidate) || evidenceAt <= (existing.evidenceAt ?? Date.parse(existing.updatedAt))) continue;
+          if (plan.kind === "duplicate") {
+            // Corroboration still establishes recency without rewriting content.
+            this.db.prepare("UPDATE memories SET evidence_at = ?, source_session = ?, source_message = ? WHERE project_id = ? AND id = ?")
+              .run(evidenceAt, source.session, source.message ?? null, this.project.id, existing.id);
+            continue;
+          }
+        }
+        if (plan.kind === "new" && max !== null && count >= max) continue;
+        this.writePlanned(candidate, { ...source, evidenceAt }, plan);
+        if (plan.kind === "new") count++;
+      }
+      if (lease.kind === "turns") {
+        const finish = this.db.prepare("UPDATE memory_turns SET body = NULL WHERE project_id = ? AND id = ?");
+        for (const turn of lease.turns) finish.run(this.project.id, turn.id);
+        this.db.prepare(`UPDATE memory_automation SET turn_failures = 0, turn_retry_at = 0, captured_at = ? WHERE project_id = ?`).run(date, this.project.id);
+        const malformed = new Set(output.malformedTurnIds);
+        if (malformed.size) this.captureWarning("Malformed queued evidence was discarded; other turns can still be learned.");
+        const latest = lease.turns.filter(turn => !malformed.has(turn.id)).reduce<CaptureTurn | undefined>((latest, turn) => !latest || turn.evidenceAt >= latest.evidenceAt ? turn : latest, undefined);
+        if (output.handoff !== undefined && latest) this.db.prepare(`UPDATE memory_automation SET handoff = ?, handoff_session = ?, handoff_at = ?
+          WHERE project_id = ? AND handoff_at <= ?`).run(output.handoff, latest.session, latest.evidenceAt, this.project.id, latest.evidenceAt);
+      } else {
+        this.db.prepare(`UPDATE memory_automation SET bootstrap_failures = 0, bootstrap_retry_at = 0,
+          bootstrapped_at = CASE WHEN ? IS NOT NULL THEN ? ELSE bootstrapped_at END, fingerprint = coalesce(?, fingerprint),
+          refresh = CASE WHEN refresh = ? AND ? IS NOT NULL THEN 0 ELSE refresh END
+          WHERE project_id = ?`).run(output.fingerprint ?? null, date, output.fingerprint ?? null, lease.refresh, output.fingerprint ?? null, this.project.id);
+      }
+      this.releaseAutomation(lease);
+      return true;
+    });
+  }
 
   count(): number {
     return Number(this.db.prepare("SELECT count(*) AS n FROM memories WHERE project_id = ?").get(this.project.id)?.n);
@@ -385,37 +557,6 @@ export class MemoryStore {
     return { counts, lastLearned, checkpointCount, databaseBytes, archived };
   }
 
-  getCheckpoint(id?: number): Checkpoint | undefined {
-    const row = this.db.prepare(`SELECT id, body, source_session AS sourceSession, source_message AS sourceMessage,
-      created_at AS createdAt FROM checkpoints WHERE project_id = ? ${id === undefined ? "" : "AND id = ?"}
-      ORDER BY id DESC LIMIT 1`).get(this.project.id, ...(id === undefined ? [] : [id]));
-    if (!row) return;
-    const { body, ...fields } = row;
-    return { ...JSON.parse(String(body)), ...fields } as Checkpoint;
-  }
-
-  listCheckpoints(): Pick<Checkpoint, "id" | "task" | "createdAt">[] {
-    return this.db.prepare(`SELECT id, json_extract(body, '$.task') AS task, created_at AS createdAt
-      FROM checkpoints WHERE project_id = ? ORDER BY id DESC`).all(this.project.id) as unknown as Pick<Checkpoint, "id" | "task" | "createdAt">[];
-  }
-
-  deleteCheckpoint(id: number): boolean {
-    return !!this.db.prepare("DELETE FROM checkpoints WHERE project_id = ? AND id = ?").run(this.project.id, id).changes;
-  }
-
-  saveCheckpoint(draft: CheckpointDraft, session: string, entry: string | undefined, max: number): Checkpoint {
-    return transaction(this.db, () => {
-      const count = this.db.prepare("SELECT count(*) AS n FROM checkpoints WHERE project_id = ?").get(this.project.id)?.n;
-      if (Number(count) >= max) throw new Error("Project checkpoints are at capacity. Use /memory delete-checkpoint <id> or increase memory.maxCheckpointsPerProject.");
-      if (draft.relatedMemoryIds.some(id => !this.get(id))) throw new Error("Related memory changed since review; retry checkpoint.");
-      const date = now();
-      this.registerProject(date);
-      const inserted = this.db.prepare(`INSERT INTO checkpoints(project_id, body, source_session, source_message, created_at)
-        VALUES (?, ?, ?, ?, ?)`).run(this.project.id, JSON.stringify(draft), session, entry ?? null, date);
-      return this.getCheckpoint(Number(inserted.lastInsertRowid))!;
-    });
-  }
-
   mergedFrom(id: number) {
     return this.db.prepare(`WITH RECURSIVE archived(id) AS (
         SELECT id FROM memories WHERE project_id = ? AND archived_into = ?
@@ -486,13 +627,8 @@ export class MemoryStore {
     return { kind: "new" };
   }
 
-  save(candidate: Candidate, source: Source, max: number, reviewed: Plan, id?: number) {
+  save(candidate: Candidate, source: Source, max: number | null, reviewed: Plan, id?: number) {
     return transaction(this.db, () => this.saveInTransaction(candidate, source, max, reviewed, id));
-  }
-
-  learningWatermarks(session: string): Set<string> {
-    return new Set(this.db.prepare("SELECT entry_id FROM learning_progress WHERE project_id = ? AND session_id = ?")
-      .all(this.project.id, session).map(row => String(row.entry_id)));
   }
 
   private registerProject(date: string) {
@@ -500,59 +636,36 @@ export class MemoryStore {
       .run(this.project.id, this.project.root, this.project.name, date);
   }
 
-  private recordLearning(progress?: LearningProgress) {
-    const date = now();
-    this.registerProject(date);
-    this.db.prepare("UPDATE projects SET last_learned_at = ? WHERE id = ?").run(date, this.project.id);
-    if (progress) this.db.prepare(`INSERT INTO learning_progress(project_id, session_id, entry_id, completed_at)
-      VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(this.project.id, progress.session, progress.entry, date);
-  }
-
-  finishLearning(progress?: LearningProgress) {
-    return transaction(this.db, () => this.recordLearning(progress));
-  }
-
-  saveBatch(entries: { candidate: Candidate; plan: Plan }[], source: Source, max: number, progress?: LearningProgress): number {
-    if (progress && (source.type !== "learn" || progress.session !== source.session)) {
-      throw new Error("Only explicitly reviewed learning can advance session progress.");
-    }
-    return transaction(this.db, () => {
-      let saved = 0;
-      for (const { candidate, plan } of entries) {
-        if (plan.kind === "duplicate") continue;
-        if (source.type === "automatic" && (plan.kind !== "new" || this.plan(candidate).kind !== "new")) continue;
-        if (!this.saveInTransaction(candidate, source, max, plan).duplicate) saved++;
-      }
-      if (progress || (saved > 0 && (source.type === "learn" || source.type === "automatic"))) this.recordLearning(progress);
-      return saved;
-    });
-  }
-
-  private saveInTransaction(candidate: Candidate, source: Source, max: number, reviewed: Plan, id?: number) {
+  private saveInTransaction(candidate: Candidate, source: Source, max: number | null, reviewed: Plan, id?: number) {
     const plan = this.plan(candidate, id);
     if (plan.kind === "duplicate" && reviewed.kind !== "update") return { memory: plan.existing, duplicate: true };
     if (plan.kind !== reviewed.kind || (plan.kind === "update" && reviewed.kind === "update" &&
         (plan.existing.id !== reviewed.existing.id || plan.existing.revision !== reviewed.existing.revision))) {
       throw new Error("Memory changed since review; retry the operation.");
     }
+    if (plan.kind === "duplicate") return { memory: plan.existing, duplicate: true };
+    if (plan.kind === "new" && max !== null && this.count() >= max) throw new Error("Project memory is at capacity. Use /memory to forget an observation or adjust maxMemoriesPerProject.");
+    return this.writePlanned(candidate, source, plan, id);
+  }
+
+  private writePlanned(candidate: Candidate, source: Source, plan: Exclude<Plan, { kind: "duplicate" }>, id?: number) {
     const date = now();
     const stableKey = id === undefined && plan.kind === "update" ? plan.existing.key : candidate.key;
     const obs = observation(candidate);
     const values = [obs.type, obs.title, obs.summary, JSON.stringify(obs.facts), JSON.stringify(obs.tags), JSON.stringify(obs.relatedFiles), stableKey, candidate.category, candidate.content, normalizeContent(candidate.content),
       candidate.importance, source.type, source.session, source.message ?? null, date,
-      candidate.expiresAt, source.type === "automatic" ? null : date];
+      candidate.expiresAt, source.type === "automatic" ? null : date, source.evidenceAt ?? null];
     if (plan.kind === "update") {
-      if (source.type === "automatic") throw new Error("Automatic learning cannot replace memories.");
+      if (source.type === "automatic" && !canUpdateAutomatic(plan.existing, candidate)) throw new Error("Automatic learning cannot replace this memory.");
       this.db.prepare(`UPDATE memories SET observation_type = ?, title = ?, summary = ?, facts = ?, tags = ?, related_files = ?, key = ?, category = ?, content = ?, normalized = ?, importance = ?,
-        source_type = ?, source_session = ?, source_message = ?, updated_at = ?, expires_at = ?, confirmed_at = ?, archived_into = NULL, revision = revision + 1
+        source_type = ?, source_session = ?, source_message = ?, updated_at = ?, expires_at = ?, confirmed_at = ?, evidence_at = ?, archived_into = NULL, revision = revision + 1
         WHERE project_id = ? AND id = ?`).run(...values, this.project.id, plan.existing.id);
       return { memory: this.get(plan.existing.id)!, duplicate: false };
     }
-    if (this.count() >= max) throw new Error("Project memory is at capacity. Expired entries still count; use /memory list or stats, then forget an entry or increase the limit.");
     this.registerProject(date);
     const result = this.db.prepare(`INSERT INTO memories(observation_type, title, summary, facts, tags, related_files, key, category, content, normalized, importance,
-      source_type, source_session, source_message, updated_at, expires_at, confirmed_at, project_id, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(...values, this.project.id, date);
+      source_type, source_session, source_message, updated_at, expires_at, confirmed_at, evidence_at, project_id, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(...values, this.project.id, date);
     return { memory: this.get(Number(result.lastInsertRowid))!, duplicate: false };
   }
 
@@ -562,8 +675,14 @@ export class MemoryStore {
   }
 
   forget(id: number, revision: number): boolean {
-    return transaction(this.db, () => !!this.db.prepare("DELETE FROM memories WHERE project_id = ? AND id = ? AND revision = ?")
-      .run(this.project.id, id, revision).changes);
+    return transaction(this.db, () => {
+      const row = this.get(id);
+      if (!row || row.revision !== revision) return false;
+      this.db.prepare("DELETE FROM memories WHERE project_id = ? AND id = ?").run(this.project.id, id);
+      this.db.prepare(`INSERT INTO memory_forgotten_keys(project_id, key, forgotten_at) VALUES (?, ?, ?)
+        ON CONFLICT(project_id, key) DO UPDATE SET forgotten_at = max(forgotten_at, excluded.forgotten_at)`).run(this.project.id, row.key, Date.now());
+      return true;
+    });
   }
 
   clear(reviewed: Pick<Memory, "id" | "revision">[]): number {

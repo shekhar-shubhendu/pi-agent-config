@@ -73,9 +73,9 @@ export async function writeMemory(access: Access, options: WriteOptions): Promis
   const { store, config } = access.enabled();
   const plan = store.plan(candidate, id);
   if (plan.kind === "duplicate") return { state: "duplicate", memory: plan.existing };
-  if (authorize === "tool" && !access.confirm) throw new Error("A model request cannot change memory without interactive approval. Use /memory remember or open an interactive session.");
+  if (authorize === "tool" && !access.confirm) throw new Error("A model request cannot change memory without interactive approval. Use /memory → Add observation in an interactive session.");
   await access.scan(candidateTextForScan(candidate), access.signal);
-  if (authorize === "tool" || (authorize === "command" && plan.kind === "update" && (config.confirmOverwrite || plan.existing.pinned))) {
+  if (authorize === "tool" || (authorize === "command" && plan.kind === "update" && (id === undefined || config.confirmOverwrite || plan.existing.pinned))) {
     if (!await confirmAction(access.confirm, "Approve this memory write?", describeProposal(candidate, plan), access.signal)) {
       return { state: "skipped" };
     }
@@ -85,7 +85,7 @@ export async function writeMemory(access: Access, options: WriteOptions): Promis
   if (current.store !== store) throw new Error("Project changed since review; retry the operation.");
   // If confirmation became required while scanning, don't let an earlier
   // permissive setting authorize an overwrite without a new review.
-  if (authorize === "command" && plan.kind === "update" && current.config.confirmOverwrite && !config.confirmOverwrite && !plan.existing.pinned) {
+  if (authorize === "command" && plan.kind === "update" && current.config.confirmOverwrite && !config.confirmOverwrite && id !== undefined && !plan.existing.pinned) {
     throw new Error("Overwrite settings changed; retry with confirmation.");
   }
   const result = store.save(candidate, source, current.config.maxMemoriesPerProject, plan, id);

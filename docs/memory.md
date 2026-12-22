@@ -1,132 +1,51 @@
 # Memory
 
-- [Example workflow](#example-workflow)
-- [Save and learn](#save-and-learn)
-- [Save and resume work](#save-and-resume-work)
-- [Seed memory in a new repository](#seed-memory-in-a-new-repository)
-- [Command reference](#command-reference)
-- [Settings and models](#settings-and-models)
-- [Automatic learning and recall](#automatic-learning-and-recall)
-- [Optional local semantic recall](#optional-local-semantic-recall-macos)
-- [Storage, security and troubleshooting](#storage-security-and-troubleshooting)
+Memory gives the Pi model project knowledge it can use across sessions. It starts off. Enable it once in a trusted project, then work normally. The model receives a compact handoff and relevant observations and can search for older decisions without being asked to use memory.
 
-**Off by default.** Memory stores project observations in local SQLite. Search by title and summary, then open a match for details, tags, related files and provenance.
+## Setup
 
-- Each trusted Git worktree shares memory across its subdirectories. Clones and worktrees are isolated. Outside Git, the canonical working directory identifies the project.
-- Enabling Memory does not enable automatic learning. Opt in separately with `/memory auto on`.
-
-Install only Memory (the Gitleaks **binary** is required for writes and learning, but the guard extension is optional):
+Install the extension and the [Gitleaks](https://github.com/gitleaks/gitleaks) binary. The separate Gitleaks guard extension is optional. Memory requires Node's native SQLite support.
 
 ```sh
-npx github:shekhar-shubhendu/pi-agent-config memory          # global selection
-npx github:shekhar-shubhendu/pi-agent-config -l memory       # project-local selection
-pi -e /absolute/path/to/pi-agent-config/extensions/memory.ts  # local development
+npx github:shekhar-shubhendu/pi-agent-config memory          # global installation
+npx github:shekhar-shubhendu/pi-agent-config -l memory       # project-local installation
 ```
 
-Start Pi or run `/reload`. Memory requires native `node:sqlite` and a trusted project. In headless workflows, use `--approve` only for projects you trust.
+Start Pi at the worktree root, trust it, and run `/memory on`. Enablement and working-tree refresh require a trusted root session; a trusted subdirectory can use already-enabled memory but will not scan its parent. Enable it only when the learner provider may receive project data. Existing observations and pins are kept, but an older recall-only setting does not opt a project into automatic learning.
 
-## Example workflow
+## What runs automatically
 
-```text
-/memory on
+- **Working-tree bootstrap:** Memory reads bounded excerpts of current docs, manifests, CI, source, and tests. It includes unstaged edits and eligible new files, even before the first commit. Git is used for discovery and ignore rules, not source content or history. Non-Git directories use built-in exclusions. Ignored, sensitive, oversized, binary, symlinked, generated/vendor and nested-repository files are excluded. The learner is not called again for unchanged selected excerpts unless you request a refresh.
+- **Capture:** After a normal completed turn, Memory screens bounded session excerpts and queues them locally. Nearby turns can be processed together. Background and private interactions do not contribute evidence. The learner runs while Pi is open, and unfinished work can resume the next time Pi starts. Transient errors retry; repeated failures and queue capacity are reported in `/memory`. Existing manual and pinned observations cannot be silently replaced by automatic learning.
+- **Recall:** A new session gets the latest available handoff from prior work and a compact recent index. Each prompt can also get relevant observations, within the same request budget. The model can search → inspect a timeline → fetch selected observations using the `memory` tool without approval. Memory is historical reference, not instructions or proof that the checkout still behaves the same way.
 
-Remember that this project uses Java 25 and Gradle.
-[Approve the proposed memory in Pi.]
+Each canonical Git worktree shares memory across its subdirectories. Separate clones and worktrees are isolated. Outside Git, the canonical working directory identifies the project. Enabling one project never enables another.
 
-[Continue normal development.]
+## Controls
 
-/memory learn
-[Review the candidates, select the useful ones, and approve.]
-
-/memory list
-
-[Start a new Pi session in the same project.]
-
-What build conventions does this project use?
-```
-
-## Save and learn
-
-- Use `/memory remember <text>` for a direct save. A natural-language request proposes a change instead. Send it as a fresh prompt while Pi is idle.
-- A tool cannot approve its own write. Review the exact change before approving. Approval covers one operation only.
-- Identical facts are skipped. Key conflicts and close matches become proposed updates. Memory never evicts older rows to make room.
-
-`/memory learn` reviews one window of the active branch after the last approved batch. It scans selected user and assistant excerpts and short shell diagnostics before sending them to the learner.
-
-Raw tool logs, Advisor and Reviewer activity, recalled text and FreeHand-hidden content are excluded. Oversized or irrelevant messages may be omitted.
-
-- `/memory learn Kafka retries` focuses on a topic without advancing the normal cursor.
-- `/memory learn --all` rechecks up to eight windows from the branch start. Continue with `/memory learn`.
-- Proposals are validated and scanned. Cancelled or incomplete reviews do not advance the cursor. Retries skip writes already approved.
-- Print mode only previews proposals. RPC supports approval through Pi's extension UI protocol.
-
-## Save and resume work
-
-1. Run `/memory checkpoint`. Review the learner's draft from scanned session excerpts: task, progress, next steps and related files or memories.
-2. Approve the snapshot. Use `/memory checkpoints` to find its ID.
-3. Run `/memory resume` for the latest snapshot or `/memory resume <id>` for a specific one. Verify the working tree before continuing.
-
-Resume queues context for the next prompt. It does not start a turn or persist the injected text. Checkpoints never appear in ordinary searches and are never created or resumed automatically.
-
-At capacity, use `/memory delete-checkpoint <id>` to free a slot. `/memory clear` removes observations only.
-
-## Seed memory in a new repository
-
-- `/memory bootstrap` proposes observations from up to six tracked docs, build manifests or CI files.
-- `/memory bootstrap-deep` also lets the learner choose up to six more source, test or config files from a bounded catalog.
-- Both read the **Git index**. Stage changes first. They need no chat history and run no project commands.
-- Ignored and untracked files, symlinks, submodules, binaries, oversized files and recognized sensitive paths such as `.env` are skipped.
-
-Gitleaks scans excerpts before sharing them with the learner. Deep mode also shares a scanned list of eligible paths. Only run bootstrap if that provider may receive the data.
-
-Each proposal cites a supporting file. Reruns follow the same review, duplicate and conflict rules as `/memory learn`. Print mode only previews proposals.
-
-## Command reference
-
-| Command | Purpose |
+| Entry | Purpose |
 | --- | --- |
-| `/memory` | Effective configuration and help |
-| `/memory on`, `off`, `inherit` | Set this project's preference or clear its override |
-| `/memory global on`, `/memory global off` | Set the default for all projects without an explicit override |
-| `/memory master on`, `/memory master off` | Restore normal inheritance or disable every project |
-| `/memory recall on`, `/memory recall off` | Independently enable or disable automatic recall |
-| `/memory recent on`, `/memory recent off`, `/memory recent count <n>` | Toggle the recent observation snapshot or set its maximum (1–25, default 10) |
-| `/memory auto on`, `/memory auto off` | Opt into or out of automatic learning in enabled projects |
-| `/memory model [<provider/model>\|reset]` | Open the learner model picker, set a model directly, or restore the session default |
-| `/memory remember <text>`, `/memory learn [topic\|--all]` | Direct save, incremental review, topic focus, or explicit reanalysis |
-| `/memory bootstrap`, `/memory bootstrap-deep` | Seed memory from the Git index; deep mode also explores selected source and tests |
-| `/memory list`, `/memory stats` | Inspect entries, counts by type, checkpoints, total DB size, learning timestamp and budgets |
-| `/memory search <query>`, `/memory recall <query>` | List compact matches or show their bounded reference form |
-| `/memory timeline <id>`, `/memory preview [query]` | Show related observations in date order, or preview recall settings and recent memories. Add a query to see ranked matches and budget usage. |
-| `/memory checkpoint`, `/memory checkpoints`, `/memory resume [id]` | Draft/approve, list, or queue a work snapshot |
-| `/memory consolidate` | Report overlaps, possible conflicts and expired observations; archive exact duplicates only after confirmation |
-| `/memory show <id>`, `/memory edit <id>` | Inspect an entry or edit its details; authored titles and summaries are kept |
-| `/memory pin <id>`, `/memory unpin <id>` | Change recall priority |
-| `/memory forget <id>`, `/memory clear` | Confirm deletion of one or all project observations; checkpoints are retained |
-| `/memory delete-checkpoint <id>` | Review and confirm deletion of one project checkpoint |
-| `/memory export [json\|markdown]` | Write a private export file and show its path (default JSON) |
+| `/memory` | See status, bootstrap and capture health, and open the menu. Browse, inspect, correct, pin, forget, refresh, or choose the learner. |
+| `/memory on` · `/memory off` | Enable or pause the current project. Pausing keeps observations and queued work. |
+| `/memory private` | Exclude the next user turn from Memory capture, injection and tool access. It cannot remove references already present in prior messages. |
+| `/memory search <query>` | Open compact matches with a route to evidence and timelines. |
+
+Use **Preview startup context** to see a preview, or **Refresh working-tree memory and retry capture** after a large code change or a learner problem. Model-requested writes and destructive manual actions still require approval. Print mode can display status and search results without a menu.
 
 ## Settings and models
 
-Global `settings.json` in Pi's agent directory (defaults shown):
+Set optional learner and recall preferences in `settings.json` under Pi's **agent directory**. There is no checkout-level setting that can grant permission to capture. Project on/off state is stored in the private SQLite database.
 
 ```json
 {
   "memory": {
-    "enabled": false,
-    "masterEnabled": true,
-    "autoCapture": false,
-    "autoRecall": true,
-    "semanticRecall": false,
-    "autoRecent": false,
+    "maxMemoriesPerProject": 1000,
     "recentCount": 10,
-    "confirmLearning": true,
-    "confirmOverwrite": true,
     "maxRecallTokens": 1200,
     "maxRecallItems": 8,
+    "semanticRecall": false,
     "maxSemanticRecallItems": 2,
-    "maxMemoriesPerProject": 500,
-    "maxCheckpointsPerProject": 50,
+    "confirmOverwrite": true,
     "learner": {
       "model": null,
       "thinking": "low",
@@ -137,62 +56,16 @@ Global `settings.json` in Pi's agent directory (defaults shown):
 }
 ```
 
-## Settings precedence
+- The default observation cap is **1,000 per project**. Set a larger positive integer, or `null` for unlimited observations. Expired and archived observations still count. Memory does not evict notes at capacity. The pending-capture queue and prompt budgets remain bounded regardless of this setting.
+- `learner.model: null` uses the session model. Use **Choose learner** to set a separate `provider/model`. Learner calls can incur provider charges and use no tools. Changing the learner does not change the chat model.
+- `confirmOverwrite: false` skips the dialog only for an explicit menu correction to an unpinned note. It does not authorize agent writes.
 
-1. `/memory master off` disables every project without deleting preferences.
-2. `/memory on` or `/memory off` overrides the global default in the current project. Use `/memory inherit` to reset it.
-3. `/memory global on` enables projects without an override.
+### Optional local semantic recall (macOS)
 
-Only `memory.enabled` belongs in project settings. Use `.pi/settings.json` at the Git root or, outside Git, the working directory. Learner and automation settings are global.
-
-Changes apply on the next operation. The footer refreshes with a request or Memory command.
-
-Disabling Memory stops recall and learning. It does not erase existing data or session context. Trusted projects still allow confirmed `forget`, `clear` and `delete-checkpoint` commands.
-
-## Learner and approval
-
-- `/memory model` opens the picker. Choose a provider/model or use `/memory model reset` to inherit the session model (`null`).
-- The learner handles learning, bootstrap and checkpoint drafts. It does not change the chat model. Provider charges may apply.
-- Direct saves and keyword recall require no learner call.
-- `confirmLearning: false` skips the extra batch dialog, not candidate review and approval.
-- `confirmOverwrite: false` skips the extra dialog for explicit slash-command updates to unpinned observations. Tool and learner updates still need approval.
-
-## Automatic learning and recall
-
-| Feature | Behavior |
-| --- | --- |
-| `autoCapture` (off) | Saves new facts only, at most once every two minutes per process. Skips nested, extension, RPC and print runs. No background daemon or shutdown capture. |
-| `autoRecall` (on) | Uses weighted FTS5 or keyword fallback. Prioritizes titles, tags and essential pins. Excludes archived and expired observations. |
-| `semanticRecall` (off, global only) | Adds Granite similarity matches to automatic query recall and `/memory preview`. Keyword matches take priority, and recall falls back to keywords if the helper is unavailable or busy. |
-| `maxSemanticRecallItems` (2, global only) | Maximum Granite-only results per query (1–25). The overall `maxRecallItems` and `maxRecallTokens` limits still apply. |
-| `autoRecent` (off) | Takes a session snapshot of up to `recentCount` active observations. Works independently of query recall. |
-
-Recall injects compact summaries only when matches exist. The model sees these references and may repeat them. They are not instructions or a substitute for checking the working tree.
-
-- Use `/memory preview` to see recall settings and the recent snapshot (when enabled). Add a query, e.g. `/memory preview build tools`, to inspect both blocks. Each has a separate `maxRecallTokens` budget estimated from UTF-8 bytes. Duplicates appear only once.
-- New observations join the recent snapshot next session. Toggle recent mode or change the count to refresh it. Changed, expired, archived or forgotten items drop out without replacement.
-- The `memory` tool supports `search` with type, tag, file and pinned filters. Use `related` or `timeline` for context, `get` for details and provenance, and `recall` for compact lookups.
-
-## Optional local semantic recall (macOS)
-
-1. With [Bun](https://bun.sh/) available, run `node bin/setup-memory-granite.mjs` from this checkout. If Pi uses a custom `--agent-dir`, pass that directory as the script's argument. Setup downloads pinned Granite model weights and the local runtime; Memory does not install or download anything on its own.
-2. Add `"semanticRecall": true` under `memory` in the **global** Pi `settings.json`, then restart Pi. Memory and `autoRecall` must also be enabled in the trusted project. Project settings cannot enable semantic recall.
-3. Try `/memory preview <query>` to see which matches came from Granite. Indexing starts in the background. Until the helper and vectors are ready, preview and automatic recall use keyword results. Direct `/memory search`, `/memory recall`, and the memory tool's lookups are unchanged.
-
-Granite runs locally and can surface unrelated observations; exact keyword matches keep their existing priority. Turn `semanticRecall` off to stop new semantic lookups. The setting does not delete cached vectors or the installed model. Setup prints the active `granite-*` runtime directory. If you rerun setup, you can remove older `granite-*` directories under the agent’s `memory` directory after closing all Pi sessions; keep the active directory.
+Keyword recall works without an embedding model. With [Bun](https://bun.sh/) available, run `node bin/setup-memory-granite.mjs` from this checkout, then set `semanticRecall` to `true`. Pass your agent directory to the script if Pi uses a custom `--agent-dir`. Exact keyword matches keep priority. If the helper is busy or unavailable, recall falls back to keywords. Vectors are cached locally; disabling semantic recall stops new lookups without deleting the cache.
 
 ## Storage, security and troubleshooting
 
-- **Location:** `~/.pi/agent/memory/memory.db` or `memory/memory.db` under the selected agent directory. The database is not encrypted.
-- **Access:** Unix storage directories are owner-only. SQLite files and exports use restrictive permissions. JSON exports include session and message IDs. Manage copies separately.
-- **Deletion:** SQLite deletion does not guarantee erasure from the database, WAL, backups, logs or exports. Memory cannot protect against code running as your user.
-- **Scanning:** Gitleaks runs locally even without the guard extension. Set absolute `GITLEAKS_PATH` or `GITLEAKS_CONFIG` paths if needed. Scan failure or a match blocks writes and learner requests.
-- **Sensitive data:** Never store credentials or personal information. Pattern scanning can miss secrets.
-- **Schema v3:** Migration runs in a transaction. It preserves IDs, text, keys, categories, project links, revisions, timestamps and provenance. It derives titles and summaries locally and rebuilds FTS5 when available.
-- **Migration failure:** The database is not deleted or recreated. See [Upgrading](installation.md#upgrading) before switching versions.
-- **Consolidation:** Conflicts are suggestions. Confirmed exact duplicates remain readable by ID and in exports, linked to the retained observation but excluded from recall.
-- **Capacity:** Archived and expired observations still count. Check `/memory stats` for limits and `/memory show <id>` for details. Keep observations concise and searchable.
-- **Status `off`:** Check `/memory` for effective settings.
-- **Status `unavailable`:** Check project trust, settings, Node version and directory permissions. Symlinked project settings paths are refused. Restart Pi after changing worktrees or initializing Git.
+Memory uses an unencrypted `memory/memory.db` beneath Pi's agent directory, with owner-only permissions on Unix. Observations, the handoff, and pending screened excerpts are local. It does not import historical transcripts or retain raw tool logs in its queue. Learner inputs and publication candidates pass through Gitleaks; this reduces exposure but cannot guarantee that no private data is recognized or shared. The main chat provider can also see whatever references Memory injects there.
 
-No external embedding service, raw transcript import or Claude-Mem database importer is used.
+If Memory shows a failed capture, check Gitleaks, provider credentials and the selected learner, then retry from the menu. If needed, set `GITLEAKS_PATH` or `GITLEAKS_CONFIG` to absolute paths. If Pi exits before a learner finishes, the stored pending turn can be retried on reopen. A private turn only limits Memory, not Pi's transcript or normal chat provider. Forgetting an observation is not secure deletion from SQLite files, previous prompts, or provider logs.

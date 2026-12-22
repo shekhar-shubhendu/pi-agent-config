@@ -293,6 +293,7 @@ export default function (pi: ExtensionAPI) {
         "action=list returns entry ids with role, estimated tokens and a preview; narrow it with sort=size, role, type, minTokens and limit. " +
         "action=edit takes entries [{id, replacement?}]: a null (or omitted) replacement removes that entry from future context, a string replaces its text. " +
         "action=summarize takes ids and replaces them with a compact head+tail digest in the first entry and removes the rest. " +
+        "Both actions reject assistant messages containing tool calls, as well as tool result messages. " +
         "All edits apply from the next turn onward and are logged, so they can be undone.",
       exposure,
       parameters: Type.Object({
@@ -333,16 +334,29 @@ export default function (pi: ExtensionAPI) {
           };
         }
 
+        const ids = params.action === "summarize" ? params.ids ?? [] : params.entries?.map(e => e.id) ?? [];
+        const wanted = new Set(ids);
+        const targets = sessionEntries.filter((entry) => entry.id && wanted.has(entry.id));
+        const protectedIds = targets.filter(({ message }) =>
+          message?.role === "toolResult" || (message?.role === "assistant" &&
+            Array.isArray(message.content) && message.content.some(part => part?.type === "toolCall")),
+        ).map(entry => entry.id);
+        if (protectedIds.length > 0) {
+          return {
+            content: [{
+              type: "text",
+              text: `No edits queued: protected tool messages cannot be edited or summarized: ${protectedIds.join(", ")}.`,
+            }],
+            details: {},
+          };
+        }
         if (params.action === "summarize") {
-          const ids = params.ids ?? [];
           if (ids.length === 0) {
             return {
               content: [{ type: "text", text: "action=summarize needs ids; call action=list first." }],
               details: {},
             };
           }
-          const wanted = new Set(ids);
-          const targets = sessionEntries.filter((entry) => entry.id && wanted.has(entry.id));
           if (targets.length === 0) {
             return {
               content: [{ type: "text", text: `No entries matched: ${ids.join(", ")}` }],

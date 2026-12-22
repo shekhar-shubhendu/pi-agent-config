@@ -30,7 +30,7 @@ Seven extensions for the [Pi coding agent](https://pi.dev/). Install just the on
 | [Reviewer](docs/extensions.md#reviewer) | Reviews your changes in the background using a separate Pi process. | `/review` |
 | [Advisor](docs/extensions.md#advisor) | Uses a second model to flag risks as you work. Off by default. | `/advisor` |
 | [Image attachments](docs/extensions.md#image-attachments) | Lets you paste or drop images into the chat editor. | `/paste-image` |
-| [Memory](docs/memory.md) | Saves project notes and checkpoints for later sessions. Off by default. | `/memory` |
+| [Memory](docs/memory.md) | Gives the model automatic project memory and cross-session recall after opt-in. | `/memory` |
 
 ## Data and permissions
 
@@ -42,7 +42,7 @@ Seven extensions for the [Pi coding agent](https://pi.dev/). Install just the on
 
 - [Installation, settings, and upgrades](docs/installation.md): choose extensions, install for one project, or change an existing install.
 - [Extension reference](docs/extensions.md): commands and options for each extension.
-- [Memory guide](docs/memory.md): save notes, resume work, and manage recall.
+- [Memory guide](docs/memory.md): enable automatic capture, recall, and working-tree bootstrap.
 
 ## Contributing
 
